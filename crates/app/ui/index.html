@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>MorfZ</title><link rel="stylesheet" href="base.css"><link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="wash" aria-hidden="true"></div>
+<div id="app">
+  <nav class="side panel" id="side" data-tauri-drag-region></nav>
+  <main>
+    <header class="bar" id="bar" data-tauri-drag-region></header>
+    <div class="body"><section class="files panel" id="files"></section><aside class="det panel" id="det"></aside></div>
+  </main>
+</div>
+<div id="jobs" aria-live="polite"></div>
+<div id="say" role="status" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

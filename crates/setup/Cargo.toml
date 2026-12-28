@@ -1,0 +1,12 @@
+[package]
+name = "morfz-setup"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Globalization"] }
+
+[build-dependencies]
+tauri-winres = "0.3"
