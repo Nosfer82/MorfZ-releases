@@ -3,14 +3,21 @@ import { t, speak, pick } from './words.js';
 import { line, win as winIcon } from './icons.js';
 import { FORMATS } from './formats.js';
 import { look as newer } from './update.js';
+import { countOpts, openOptions } from './options.js';
 
 const invoke = (n, a) => window.__TAURI__.core.invoke(n, a), on = (n, f) => window.__TAURI__.event.listen(n, e => f(e.payload)), win = window.__TAURI__.window.getCurrentWindow(), $ = s => document.querySelector(s);
 /** What the user chose. `devices` holds only what differs from the suggestion. */
-const set = { language: '', theme: '', glass: 'tinted', video: 'mp4_h264', audio: 'mp3', image: 'jpg', quality: 1, height: 0, side: 0, told: false, folder: '', rank: 'balanced', devices: {}, together: 0, asked: false, updates: true, looked: 0, skipped: '' };
+const set = { language: '', theme: '', glass: 'tinted', video: 'mp4_h264', audio: 'mp3', image: 'jpg', quality: 1, height: 0, side: 0, told: false, folder: '', rank: 'balanced', devices: {}, together: 0, asked: false, updates: true, looked: 0, skipped: '', opts: {} };
 const keep = { set, save: () => save(), busy: () => S.running, close: async () => { await saveNow(); await new Promise(r => setTimeout(r, 900)); invoke('exit'); } };
 const S = { list: [], next: 1, shown: 'all', tab: 'video', on: null, every: false, running: false, held: false, check: null, advice: null, version: '', codecs: {}, accounts: [], downloads: '' };
 const base = p => p.split(/[\\/]/).filter(Boolean).pop() ?? p, nameOf = id => pick(FORMATS[id].name);
-let saving; const save = () => { clearTimeout(saving); saving = setTimeout(saveNow, 250); }, saveNow = () => { clearTimeout(saving); return invoke('save', { value: set }).catch(e => console.warn(e)); };
+const persistableOpts = o => {
+  if (!o || typeof o !== 'object') return {};
+  const copy = { ...o };
+  for (const k of ['start', 'end', 'sub_ext', 'sub_burn', 'audio_tracks', 'sub_tracks', 'sub_default', 'sub_burn_track']) delete copy[k];
+  return copy;
+};
+let saving; const save = () => { clearTimeout(saving); saving = setTimeout(saveNow, 250); }, saveNow = () => { clearTimeout(saving); return invoke('save', { value: { ...set, opts: persistableOpts(set.opts) } }).catch(e => console.warn(e)); };
 /** What must not be missed stays for a while, also when other words come after it. */
 let quiet, kept = []; const say = (text, ms = 4500, must = false) => { const s = $('#say'); if (must && !kept.includes(text)) kept.push(text); s.textContent = (must ? kept : [...kept, text]).join(' · '); s.hidden = false; clearTimeout(quiet); quiet = setTimeout(() => { s.hidden = true; kept = []; }, kept.length ? Math.max(ms, 15000) : ms); };
 const clock = s => { s = Math.round(s); const p = n => String(n).padStart(2, '0'); return s >= 3600 ? `${Math.floor(s / 3600)}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}` : `${Math.floor(s / 60)}:${p(s % 60)}`; };
@@ -69,9 +76,12 @@ function panel() {
   const ids = Object.keys(FORMATS).filter(id => FORMATS[id].kind === kind), some = S.every ? ids : ids.filter(id => FORMATS[id].top || id === now), first = ids[0];
   const card = id => { const x = FORMATS[id]; return h('button', { class: 'fm', 'data-format': id, 'aria-pressed': String(id === now), disabled: f && busy(f), onclick: () => take(id) }, h('b', {}, nameOf(id), x.fresh ? h('em', { class: 'fresh' }, t('fresh')) : id === first ? h('em', {}, t('best')) : null), h('span', {}, pick(x.pro)), h('span', {}, pick(x.con))); };
   const warn = f && WHOLE.includes(now) && LOST.test(f.media.audio), film = FORMATS[now].kind === 'video', photo = FORMATS[now].kind === 'image', free = now === 'copy' || now === 'mkv_ffv1' || WHOLE.includes(now) || photo && !['jpg', 'webp', 'avif', 'jxl', 'jp2', 'pdf'].includes(now);
+  const effOpts = f ? (f.opts ?? set.opts ?? {}) : (set.opts ?? {}), optCount = countOpts(effOpts);
+  const optBtn = (film || kind === 'audio') ? h('button', { class: 'opt-btn' + (optCount ? ' own' : ''), disabled: f && busy(f), onclick: () => openOptions({ file: f ?? null, format: now, opts: effOpts, invoke, onSave: next => { if (f) { f.opts = (countOpts(next) || countOpts(set.opts)) ? next : null; if (!busy(f)) { f.state = null; f.error = null; } } else { set.opts = next; S.list.forEach(x => { if (!x.opts && !busy(x)) { x.state = null; x.error = null; } }); save(); } draw(); } }) }, line('sliders'), h('span', {}, t('options')), optCount ? h('em', {}, String(optCount)) : null) : null;
   $('#det').dataset.tab = kind + S.every; $('#det').replaceChildren(...[h('h2', {}, f ? t('f_one') : t('f_' + kind)), !f || f.media.kind === 'video' ? seg([['video', t('video')], ['audio', t(f ? 'sound' : 'audio')], ...(f ? [] : [['image', t('image')]])], kind, v => { S.tab = v; if (f) take(v === f.media.kind ? set[v] : set.audio); else draw(); }, t('files')) : null,
     f?.format ? h('button', { class: 'btn small', onclick: () => { f.format = null; S.tab = f.media.kind; draw(); } }, t('f_as')) : null, warn ? h('div', { class: 'warnbox', style: 'margin:0' }, t('lossless_no')) : null,
     h('div', { class: 'fms scroll' }, some.map(card), h('button', { class: 'fm more', onclick: () => { S.every = !S.every; draw(); } }, S.every ? t('fewer') : t('every', ids.length))),
+    optBtn,
     free ? null : h('div', { class: 'opt' }, h('span', {}, t('quality')), seg([0, 1, 2].map(q => [q, t('q' + q)]), set.quality, q => { set.quality = q; save(); draw(); }, t('quality'))),
     film && now !== 'copy' && now !== 'mkv_ffv1' ? h('label', { class: 'opt' }, h('span', {}, t('height')), select([[0, t('h0')], ...[2160, 1440, 1080, 720, 480, 360].map(x => [x, x + 'p'])], set.height, v => { set.height = +v; save(); draw(); })) : null,
     photo && now !== 'ico' ? h('label', { class: 'opt' }, h('span', {}, t('longest')), select([[0, t('h0')], ...[3840, 2560, 1920, 1600, 1280, 800].map(x => [x, x + ' px'])], set.side, v => { set.side = +v; save(); draw(); })) : null].filter(Boolean)); if (sameTab) $('.fms').scrollTop = scroll;
@@ -104,20 +114,30 @@ on('found', x => {
 });
 /** Signing in and out. The password is typed on the site's own page. */
 function accounts(only) {
-  return sheet(close => { const box = h('div', { class: 'accs' }), bad = h('p', { class: 'bad' }), fill = () => box.replaceChildren(...Object.keys(SITES).filter(s => !only || s === only).map(s => { const is = S.accounts.includes(s); return h('div', { class: 'acc', 'data-site': s }, h('b', {}, SITES[s]), h('span', { class: is ? 'good' : '' }, t(is ? 'signed' : 'not_signed')), is ? h('button', { class: 'btn small', onclick: async () => { S.accounts = await invoke('sign_out', { site: s }); fill(); } }, t('sign_out')) : [h('button', { class: 'btn small', onclick: () => { bad.textContent = ''; invoke('sign_in', { site: s }).catch(e => { bad.textContent = e; }); } }, t('sign_in')), h('button', { class: 'btn small', title: t('cookie_how'), onclick: async () => { bad.textContent = ''; try { S.accounts = await invoke('cookie_file', { site: s }); heard(); } catch { bad.textContent = t('cookie_bad'); } } }, t('cookie_file'))]); }));
-    const heard = () => { fill(); const f = S.wants; if (f && S.accounts.includes(siteOf(f.url))) { S.wants = null; f.account = true; lookAgain(f); close(); } }; S.hearAccount = x => { S.accounts = x.signed; if (!x.signed.includes(x.site)) bad.textContent = t('not_yet'); heard(); }; fill();
+  return sheet(close => { const box = h('div', { class: 'accs' }), bad = h('p', { class: 'bad' }), fill = () => box.replaceChildren(...Object.keys(SITES).filter(s => !only || s === only).map(s => { const is = S.accounts.includes(s); return h('div', { class: 'acc', 'data-site': s }, h('b', {}, SITES[s]), h('span', { class: is ? 'good' : '' }, t(is ? 'signed' : 'not_signed')), is ? h('button', { class: 'btn small', onclick: async () => { S.accounts = await invoke('sign_out', { site: s }); fill(); } }, t('sign_out')) : [h('button', { class: 'btn small', onclick: () => { bad.textContent = ''; invoke('sign_in', { site: s }).catch(e => { bad.textContent = e; }); } }, t('sign_in')), h('button', { class: 'btn small', title: t('cookie_how'), onclick: async () => { bad.textContent = ''; try { S.accounts = await invoke('cookie_file', { site: s }); heard(); } catch (e) { bad.textContent = t(e === 'lock' ? 'acc_lock' : 'cookie_bad'); } } }, t('cookie_file'))]); }));
+    const heard = () => { fill(); const f = S.wants; if (f && S.accounts.includes(siteOf(f.url))) { S.wants = null; f.account = true; lookAgain(f); close(); } }; S.hearAccount = x => { S.accounts = x.signed; heard(); if (x.error) bad.textContent = t('acc_lock'); else if (!x.signed.includes(x.site)) bad.textContent = t('not_yet'); }; fill();
     return [h('h2', {}, t('accounts')), h('p', {}, t('acc_how')), box, bad, h('p', { class: 'note' }, t('acc_risk')), h('div', { class: 'end' }, h('button', { class: 'btn main', autofocus: true, onclick: () => close() }, t('close')))]; }, true).then(() => { S.hearAccount = null; S.wants = null; });
 }
-on('account', x => { if (S.hearAccount) S.hearAccount(x); else S.accounts = x.signed; });
+on('account', x => { if (S.hearAccount) return S.hearAccount(x); S.accounts = x.signed; if (x.error) say(t('acc_lock'), 9000); });
 /** Files are shown as soon as they have been read. */
 async function add(paths) { const first = S.next; S.next += 5001; S.pending = { n: 0, good: 0 }; const [n, more] = await invoke('add', { paths, first }); if (more) say(t('more_files', n), 0, true); if (!n) say(t('none_in')); else S.pending.of = n; }
 function clear() { S.list = S.list.filter(busy); S.on = null; draw(); }
 async function go(some) {
   const l = (some ?? S.list).filter(f => can(f) && !busy(f)); if (!l.length) return; S.held = false; S.running = true; S.batch = [...(S.batch ?? []).filter(busy), ...l];
-  for (const f of l) Object.assign(f, { state: 'waiting', share: 0, speed: 0, error: null });
-  const wish = { quality: set.quality, height: set.height, side: set.side, slow: set.rank === 'small' }; draw(); await invoke('go', { jobs: l.map(f => ({ id: f.id, path: f.path, format: target(f), device: deviceOf(target(f)), wish, folder: set.folder || null, link: f.url ? { url: f.url, title: f.link.title, image: f.media.kind === 'image', count: Math.max(1, f.link.count), account: f.account } : null })), most: set.together || S.advice?.together || 2 });
+  for (const f of l) Object.assign(f, { state: 'waiting', share: 0, speed: 0, error: null, sent: f.opts ? null : { ...set.opts } });
+  draw();
+  try {
+    await invoke('go', { jobs: l.map(f => ({ id: f.id, path: f.path, format: target(f), device: deviceOf(target(f)), wish: { quality: set.quality, height: set.height, side: set.side, slow: set.rank === 'small', opts: f.opts ?? set.opts ?? {} }, folder: set.folder || null, link: f.url ? { url: f.url, title: f.link.title, image: f.media.kind === 'image', count: Math.max(1, f.link.count), account: f.account } : null })), most: set.together || S.advice?.together || 2 });
+  } catch (e) {
+    for (const f of l) { f.state = null; f.error = 'failed|' + String(e); }
+    S.running = S.list.some(busy);
+    draw();
+    say(t('e_failed'));
+  }
 }
-async function stop(id = null) { const gone = await invoke('stop', { id }); for (const f of S.list) if (gone.includes(f.id)) f.state = 'stopped'; if (id == null) S.held = false; if (!S.list.some(busy)) S.running = false; draw(); }
+/** The general time cut ends with the queue. A file that was not made keeps it as its own, so that "Again" makes the same piece. */
+const keepCut = f => { if (!f.opts && (f.sent?.start != null || f.sent?.end != null)) f.opts = f.sent; };
+async function stop(id = null) { const gone = await invoke('stop', { id }); for (const f of S.list) if (gone.includes(f.id)) { f.state = 'stopped'; keepCut(f); } if (id == null) S.held = false; if (!S.list.some(busy)) S.running = false; draw(); }
 async function hold() { S.held = !S.held; await invoke('hold', { on: S.held }); S.list.filter(f => f.state === 'running').forEach(tick); draw(); }
 
 const DEVICE = { nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD' }, deviceName = d => DEVICE[d] ?? t('cpu'), hasCheck = () => !!S.check?.speeds && Object.keys(S.check.speeds).length > 0;
@@ -150,9 +170,9 @@ on('seen', x => {
   const p = S.pending ?? {}; p.n++; if (x.media) { if (S.list.some(f => f.path === x.path && !f.url)) { if (x.single) say(t('twice')); } else { p.good++; const f = { id: x.id, path: x.path, media: x.media, format: null }; const i = S.list.findIndex(y => y.id > f.id); S.list.splice(i < 0 ? S.list.length : i, 0, f); if (S.list.length === 1) S.tab = f.media.kind; } p.good++; } else if (!x.media && x.single) { p.good++; say(t('not_media', base(x.path))); }
   if (p.of && p.n >= p.of && !p.good) say(t('none_in')); draw();
 });
-on('job', x => { const f = S.list.find(y => y.id === x.id); if (!f) return; if (x.instead) return say(t('by_cpu')); if (x.share != null) { const was = f.state; Object.assign(f, { state: 'running', share: x.share, speed: x.speed, coming: x.coming }); return was === 'running' ? tick(f) : draw(); }
-  if (x.done) Object.assign(f, { state: 'done', out: x.done, bytes: x.bytes, share: 1 }); else if (x.error.startsWith('stopped')) f.state = 'stopped'; else Object.assign(f, { state: null, error: x.error }); tick(f); draw(); });
-on('idle', () => { S.running = S.held = false; win.setProgressBar({ status: 'none' }).catch(() => {}); draw(); });
+on('job', x => { const f = S.list.find(y => y.id === x.id); if (!f) return; if (x.instead) return x.instead === 'mkv' ? say(t('as_mkv', f.link?.title ?? base(f.path)), 9000) : say(t('by_cpu')); if (x.share != null) { const was = f.state; Object.assign(f, { state: 'running', share: x.share, speed: x.speed, coming: x.coming }); return was === 'running' ? tick(f) : draw(); }
+  if (x.done) Object.assign(f, { state: 'done', out: x.done, bytes: x.bytes, share: 1 }); else { if (x.error.startsWith('stopped')) f.state = 'stopped'; else Object.assign(f, { state: null, error: x.error }); keepCut(f); } tick(f); draw(); });
+on('idle', () => { S.running = S.held = false; if (set.opts && (set.opts.start != null || set.opts.end != null)) { set.opts.start = null; set.opts.end = null; } win.setProgressBar({ status: 'none' }).catch(() => {}); draw(); });
 on('check', c => S.hearCheck?.(c));
 on('closing', async b => { if (b && !await choose(t('quit_q'), t('quit_how'), [['yes', t('quit')]], true)) return; await saveNow(); invoke('exit'); });
 on('tauri://drag-enter', () => { if (!$('.drop')) ($('dialog') ?? document.body).append(h('div', { class: 'drop' }, t('drop_now'))); }); on('tauri://drag-leave', () => $('.drop')?.remove());
@@ -161,6 +181,6 @@ document.addEventListener('paste', e => { if (!e.target.closest?.('input') && !$
 document.addEventListener('contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); });
 document.addEventListener('keydown', e => { if (e.ctrlKey && e.code === 'KeyO') { e.preventDefault(); if (!$('dialog')) pickFiles(e.shiftKey); } else if (e.ctrlKey && ['KeyR', 'KeyP', 'KeyF', 'KeyJ', 'KeyU'].includes(e.code) || ['F3', 'F5', 'F7'].includes(e.key)) e.preventDefault(); else if (e.key === 'Escape' && S.on && !$('dialog')) { S.on = null; draw(); } });
 
-const s = await invoke('start'); greek = s.greek; S.version = s.version; for (const k in set) if (typeof s.settings[k] === typeof set[k] && s.settings[k] !== null) set[k] = s.settings[k]; for (const [k, d] of [['video', 'mp4_h264'], ['audio', 'mp3'], ['image', 'jpg']]) if (FORMATS[set[k]]?.kind !== k) set[k] = d; S.accounts = s.accounts; S.downloads = s.downloads ?? '';
+const s = await invoke('start'); greek = s.greek; S.version = s.version; for (const k in set) if (typeof s.settings[k] === typeof set[k] && s.settings[k] !== null) set[k] = s.settings[k]; set.opts = persistableOpts(set.opts); for (const [k, d] of [['video', 'mp4_h264'], ['audio', 'mp3'], ['image', 'jpg']]) if (FORMATS[set[k]]?.kind !== k) set[k] = d; S.accounts = s.accounts; S.downloads = s.downloads ?? '';
 S.codecs = Object.fromEntries(s.formats.map(f => [f.id, f.codec])); if (s.check.speeds) { S.check = s.check; S.advice = await invoke('advice', { check: s.check }); }
 Object.assign(window, { __M: { S, set, add, go, links, checkPc, FORMATS } }); dress(); requestAnimationFrame(() => setTimeout(async () => { await win.show(); await win.setFocus(); if (!s.engine) say(t('no_engine'), 1e8); else if (!set.asked) checkPc('ask'); if (s.files.length) add(s.files); setTimeout(() => newer(keep), 6000); }, 30));

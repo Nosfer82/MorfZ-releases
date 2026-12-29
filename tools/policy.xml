@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What ImageMagick may do for MorfZ. This is the master copy: tools/pack.sh puts it into engines, in the place of ImageMagick's own open one.
+     The last rule that fits wins. Only the kinds of pictures that pictures.rs names are open; whatever is not named here is shut. -->
+<policymap>
+  <policy domain="Undefined" rights="none"/>
+  <!-- No other programs, no filters, and no names that are read as a list, a pipe or an address. -->
+  <policy domain="delegate" rights="none" pattern="*"/>
+  <policy domain="filter" rights="none" pattern="*"/>
+  <policy domain="path" rights="none" pattern="@*"/>
+  <policy domain="path" rights="none" pattern="|*"/>
+  <policy domain="system" name="svg" rights="none" pattern="external-references"/>
+  <policy domain="system" name="svg" rights="none" pattern="substitute-entities"/>
+  <!-- A picture is by its content what it is, whatever its ending says: so everything first shut, then what is needed opened. -->
+  <policy domain="coder" rights="none" pattern="*"/>
+  <policy domain="coder" rights="read|write" pattern="{JPEG,JPG,JPE,PJPEG,PNG,PNG8,PNG24,PNG32,PNG48,PNG64,PNG00,APNG,WEBP,HEIC,HEIF,AVIF,JXL,JP2,J2K,J2C,JPC,JPT,JPM,TIFF,TIFF64,BMP,BMP2,BMP3,GIF,GIF87,ICO,ICON,CUR,PSD,PSB,TGA,ICB,VDA,VST,EXR,HDR,DDS,DXT1,DXT5,QOI}"/>
+  <policy domain="coder" rights="read" pattern="{AVCI,PCX,DCX,PPM,PGM,PBM,PAM,PNM,PFM,SGI,RGB,XCF,XPM,XBM,WBMP,EMF,WMF,PICT,PCT,CIN,DPX,FITS,FTS,MNG,JNG,DIB}"/>
+  <policy domain="coder" rights="read" pattern="{3FR,ARW,CR2,CR3,CRW,DCR,DCRAW,DNG,ERF,FFF,IIQ,K25,KDC,MDC,MEF,MOS,MRW,NEF,NRW,ORF,PEF,RAF,RAW,RMF,RW2,RWL,SR2,SRF,SRW,STI,X3F}"/>
+  <!-- Drawings: pictures.rs asks for them as "rsvg:", which is inside ImageMagick itself; the plain way would start Inkscape. -->
+  <policy domain="coder" rights="read" pattern="{SVG,SVGZ,RSVG}"/>
+  <policy domain="coder" rights="write" pattern="PDF"/>
+  <!-- A small file can say that it is endless. The largest cameras and panoramas stay far below this. -->
+  <policy domain="resource" name="width" value="200KP"/>
+  <policy domain="resource" name="height" value="200KP"/>
+  <policy domain="resource" name="area" value="4GP"/>
+  <policy domain="resource" name="list-length" value="4096"/>
+</policymap>

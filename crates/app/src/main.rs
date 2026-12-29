@@ -58,6 +58,23 @@ async fn choose(window: WebviewWindow, folder: bool) -> Vec<String> {
     let l = if folder { d.pick_folder().await.into_iter().collect() } else { d.pick_files().await.unwrap_or_default() };
     l.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
 }
+#[tauri::command]
+async fn choose_sub(window: WebviewWindow) -> Option<String> {
+    let f = rfd::AsyncFileDialog::new().set_parent(&window).add_filter("Subtitles", &["srt", "ass", "ssa", "vtt"]).pick_file().await?;
+    Some(f.path().to_string_lossy().into_owned())
+}
+#[tauri::command]
+async fn detect_crop(path: PathBuf) -> Result<(u32, u32, u32, u32), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let m = media::read(&path).map_err(|_| "unknown".to_string())?;
+        if m.kind != "video" {
+            return Err("nothing".into());
+        }
+        formats::detect_crop(&path, m.duration, m.wide, m.high, &AtomicBool::new(false), |_| ()).ok_or_else(|| "failed".into())
+    })
+    .await
+    .map_err(|_| "failed".to_string())?
+}
 /// All files in these places, folders with what is in them. A link to another folder is not followed: it may lead in a circle.
 fn files(l: &[PathBuf], most: usize) -> Vec<PathBuf> {
     let (mut out, mut open) = (vec![], l.iter().rev().cloned().collect::<Vec<_>>());
@@ -122,7 +139,7 @@ async fn sign_in(handle: AppHandle, site: String) -> Result<(), String> {
         .on_page_load(|w, p| drop(w.set_title(&format!("https://{}", p.url().host_str().unwrap_or("")))))
         .build().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
-        let home = handle.state::<Home>().0.clone();
+        let (home, mut bad) = (handle.state::<Home>().0.clone(), None);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1200));
             if handle.get_webview_window("signin").is_none() {
@@ -130,12 +147,16 @@ async fn sign_in(handle: AppHandle, site: String) -> Result<(), String> {
             }
             // Not on the window's own thread, which has to answer this.
             let Ok(l) = w.cookies() else { continue };
-            if accounts::keep(&home, s, &accounts::text(s, &l)).is_ok() {
-                let _ = w.destroy();
-                break;
+            match accounts::keep(&home, s, &accounts::text(s, &l)) {
+                Err(e) if e == "notsigned" => {}
+                r => {
+                    bad = r.err();
+                    let _ = w.destroy();
+                    break;
+                }
             }
         }
-        let _ = handle.emit("account", json!({"site": s.id, "signed": accounts::signed(&home)}));
+        let _ = handle.emit("account", json!({"site": s.id, "signed": accounts::signed(&home), "error": bad}));
     });
     Ok(())
 }
@@ -246,7 +267,7 @@ fn main() {
         .manage(Home(home))
         .manage(jobs::Queue::default())
         .manage(Checking::default())
-        .invoke_handler(tauri::generate_handler![start, save, set_look, choose, add, look, sign_in, sign_out, cookie_file, renew, go, stop, hold, check_pc, stop_check, advice, show_item, exit, newer::update_look, newer::update_go, newer::update_stop, newer::update_page])
+        .invoke_handler(tauri::generate_handler![start, save, set_look, choose, choose_sub, detect_crop, add, look, sign_in, sign_out, cookie_file, renew, go, stop, hold, check_pc, stop_check, advice, show_item, exit, newer::update_look, newer::update_go, newer::update_stop, newer::update_page])
         .setup(move |app| {
             let mut w = WebviewWindowBuilder::new(app, "main", WebviewUrl::default());
             if own {

@@ -1,5 +1,5 @@
 //! The programs that do the work. They run on their own, so a broken file can end one of them but never MorfZ.
-use std::{ffi::OsStr, io::Read, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::{Duration, Instant}};
+use std::{ffi::OsStr, io::Read, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::{JobObjects::*, Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, PROCESS_SUSPEND_RESUME}}};
 
 #[link(name = "ntdll")]
@@ -56,7 +56,7 @@ impl Drop for Group {
         unsafe { CloseHandle(self.0 as HANDLE) };
     }
 }
-pub fn start(c: &mut Command) -> std::io::Result<(Child, Group)> {
+pub fn start(c: &mut Command) -> std::io::Result<(Child, Arc<Group>)> {
     // It waits until it is in the group, so nothing it starts can be outside.
     let child = c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED).spawn()?;
     unsafe {
@@ -67,28 +67,42 @@ pub fn start(c: &mut Command) -> std::io::Result<(Child, Group)> {
         let h = child.as_raw_handle() as HANDLE;
         AssignProcessToJobObject(j, h);
         NtResumeProcess(h);
-        Ok((child, Group(j as isize)))
+        Ok((child, Arc::new(Group(j as isize))))
     }
 }
 /// Runs to the end: whether it went well, what it said, and what it complained about. Nothing when it did not start, was stopped or took too long.
 pub fn talk(c: &mut Command, most: Duration, stop: &AtomicBool) -> Option<(bool, Vec<u8>, String)> {
+    talk_held(c, most, stop, &|| false, |_| ())
+}
+/// The same for work that can be paused: `give` hears the engine when it begins, and nothing when it has ended. The time of a pause does not count.
+pub fn talk_held(c: &mut Command, most: Duration, stop: &AtomicBool, held: &dyn Fn() -> bool, give: impl Fn(Option<Arc<Group>>)) -> Option<(bool, Vec<u8>, String)> {
     let (mut child, group) = start(c).ok()?;
+    give(Some(group.clone()));
+    let r = hear(&mut child, &group, most, stop, held);
+    give(None);
+    r
+}
+fn hear(child: &mut Child, group: &Group, most: Duration, stop: &AtomicBool, held: &dyn Fn() -> bool) -> Option<(bool, Vec<u8>, String)> {
     let all = |mut r: Box<dyn Read + Send>| std::thread::spawn(move || {
         let mut b = vec![];
         let _ = r.read_to_end(&mut b);
         b
     });
     let (out, err) = (all(Box::new(child.stdout.take()?)), all(Box::new(child.stderr.take()?)));
-    let end = Instant::now() + most;
+    let mut left = most;
     loop {
+        let since = Instant::now();
         match child.try_wait().ok()? {
             Some(s) => return Some((s.success(), out.join().ok()?, String::from_utf8_lossy(&err.join().ok()?).into_owned())),
-            None if Instant::now() > end || stop.load(Relaxed) => {
+            None if left.is_zero() || stop.load(Relaxed) => {
                 group.kill();
                 let _ = child.wait();
                 return None;
             }
             None => std::thread::sleep(Duration::from_millis(10)),
+        }
+        if !held() {
+            left = left.saturating_sub(since.elapsed());
         }
     }
 }
@@ -132,5 +146,12 @@ mod tests {
         // The pipe closes only when the inner program is gone as well.
         child.stdout.take().unwrap().read_to_end(&mut vec![]).unwrap();
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+    #[test]
+    fn a_pause_does_not_use_up_the_time() {
+        let ping = || { let mut c = Command::new("ping"); c.args(["-n", "3", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()); c };
+        let (no, most) = (AtomicBool::new(false), Duration::from_millis(500));
+        assert!(talk_held(&mut ping(), most, &no, &|| true, |_| ()).is_some_and(|r| r.0));
+        assert!(talk(&mut ping(), most, &no).is_none());
     }
 }

@@ -31,12 +31,21 @@ pub struct Link {
 pub struct Live {
     pub stop: AtomicBool,
     link: bool,
+    /// Paused. An engine that begins meanwhile waits too.
+    held: AtomicBool,
     /// The running engine, for holding and ending it.
-    group: Mutex<Option<Group>>,
+    group: Mutex<Option<Arc<Group>>>,
 }
 impl Live {
-    pub fn take(&self, g: Option<Group>) {
-        *self.group.lock().unwrap() = g;
+    pub fn take(&self, g: Option<Arc<Group>>) {
+        let mut now = self.group.lock().unwrap();
+        if let Some(g) = g.as_ref().filter(|_| self.held()) {
+            g.hold(true);
+        }
+        *now = g;
+    }
+    pub fn held(&self) -> bool {
+        self.held.load(Relaxed)
     }
     pub fn kill(&self) {
         if let Some(g) = &*self.group.lock().unwrap() {
@@ -44,7 +53,9 @@ impl Live {
         }
     }
     fn hold(&self, on: bool) {
-        if let Some(g) = &*self.group.lock().unwrap() {
+        let now = self.group.lock().unwrap();
+        // Windows counts how often a program was stopped, so never twice.
+        if self.held.swap(on, Relaxed) != on && let Some(g) = &*now {
             g.hold(on);
         }
     }
@@ -111,7 +122,13 @@ pub fn pump(app: &AppHandle) {
 }
 /// A name nobody has yet: "film.mp4", then "film (2).mp4".
 fn free(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..).map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).find(|p| !p.exists()).unwrap()
+    (1..).map(|n| dir.join(fit(stem, &if n == 1 { format!(".{ext}") } else { format!(" ({n}).{ext}") }))).find(|p| !p.exists()).unwrap()
+}
+/// Windows takes 255 letters for a name. One that would be longer loses letters at its end, before what tells it from others.
+fn fit(stem: &str, end: &str) -> String {
+    let (most, mut n) = (255usize.saturating_sub(end.encode_utf16().count()), 0);
+    let short: String = stem.chars().take_while(|c| { n += c.len_utf16(); n <= most }).collect();
+    if short.len() == stem.len() { format!("{stem}{end}") } else { format!("{}{end}", short.trim_end_matches([' ', '.'])) }
 }
 /// Gives the finished file its name without ever taking the place of another.
 fn settle(part: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
@@ -169,7 +186,7 @@ pub fn run(home: &Path, j: &Job, live: &Live, tell: impl Fn(f64, f64, bool), ins
     let dir = j.folder.clone().or_else(|| if j.link.is_some() { downloads() } else { j.path.parent().map(Path::to_path_buf) }).ok_or("write|")?;
     fs::create_dir_all(&dir).map_err(|_| "write|")?;
     let Some(l) = &j.link else {
-        return convert(home, j, &j.path, &j.path.file_stem().unwrap_or_default().to_string_lossy(), &dir, j.wish, live, &|a, b| tell(a, b, false), &instead);
+        return convert(home, j, &j.path, &j.path.file_stem().unwrap_or_default().to_string_lossy(), &dir, j.wish.clone(), live, &|a, b| tell(a, b, false), &instead);
     };
     let at = dir.join(format!("{}-{}.morfz", *MARK, j.id));
     let note = halves::note(home, &at);
@@ -195,7 +212,7 @@ pub fn run(home: &Path, j: &Job, live: &Live, tell: impl Fn(f64, f64, bool), ins
     let (mut first, mut bytes, mut bad) = (None, 0, None);
     for (i, f) in files.iter().enumerate() {
         let stem = if n > 1 { format!("{stem} {:02}", i + 1) } else { stem.clone() };
-        match convert(home, j, f, &stem, &dir, Wish { same: true, ..j.wish }, live, &|a, b| tell((i as f64 + a) / n as f64, b, false), &instead) {
+        match convert(home, j, f, &stem, &dir, Wish { same: true, ..j.wish.clone() }, live, &|a, b| tell((i as f64 + a) / n as f64, b, false), &instead) {
             Ok((p, b)) => { first = first.or(Some(p)); bytes += b; }
             Err(e) if e.starts_with("stopped") => return Err(e),
             // Between photos there may be a short film; it is kept as it came.
@@ -212,7 +229,7 @@ fn settle_copy(f: &Path, dir: &Path, stem: &str) -> Result<(PathBuf, u64), Strin
 #[allow(clippy::too_many_arguments)]
 fn convert(home: &Path, j: &Job, from: &Path, stem: &str, dir: &Path, wish: Wish, live: &Live, tell: &impl Fn(f64, f64), instead: &impl Fn(&str)) -> Result<(PathBuf, u64), String> {
     let m = media::read(from).map_err(|e| format!("{e}|"))?;
-    let (ext, mux) = formats::container(&j.format, &m).ok_or("failed|")?;
+    let (ext, mux) = formats::container(&j.format, &m, &wish.opts).ok_or("failed|")?;
     let part = dir.join(format!("{}-{}-{}.morfz", *MARK, j.id, stem.chars().take(40).collect::<String>()));
     let _note = halves::note(home, &part);
     let drop_part = |e: String| { let _ = fs::remove_file(&part); e };
@@ -223,7 +240,7 @@ fn convert(home: &Path, j: &Job, from: &Path, stem: &str, dir: &Path, wish: Wish
         if wish.same && m.video == mux && (wish.side == 0 || m.wide.max(m.high) <= wish.side) {
             return settle_copy(from, dir, stem);
         }
-        pictures::make(pictures::recipe(&j.format, mux, &m, wish, from, &part), &live.stop).map_err(|e| drop_part(if live.stop.load(Relaxed) { "stopped|".into() } else { why(&e) }))?;
+        pictures::make(pictures::recipe(&j.format, mux, &m, wish, from, &part), live).map_err(|e| drop_part(if live.stop.load(Relaxed) { "stopped|".into() } else { why(&e) }))?;
         let bytes = part.metadata().map_or(0, |m| m.len());
         // PDF can be written here but not read.
         let whole = if mux == "pdf" { fs::read(&part).is_ok_and(|b| b.starts_with(b"%PDF")) } else { settle_look(&part, mux) };
@@ -235,10 +252,39 @@ fn convert(home: &Path, j: &Job, from: &Path, stem: &str, dir: &Path, wish: Wish
     if m.kind == "image" {
         return Err("nothing|".into());
     }
+    if m.duration > 0.0 && wish.opts.start.is_some_and(|s| s.is_finite() && s >= m.duration) {
+        return Err(drop_part("trim|".into()));
+    }
     let mut device = j.device;
+    let mut wish = wish;
+    let mut _subs = None;
+    if let Some(sub_src) = wish.opts.sub_ext.clone().filter(|x| !x.is_empty()) {
+        let sub_ext = Path::new(&sub_src).extension().and_then(|e| e.to_str()).filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("srt");
+        // In a folder of its own that is written down like a half file, so that a crash leaves nothing. Not in the user's folder.
+        let at = home.join(format!("{}-{}.subs.morfz", *MARK, j.id));
+        let nest = Nest(at.clone(), halves::note(home, &at));
+        fs::create_dir_all(&at).map_err(|_| "write|")?;
+        wish.opts.sub_ext = Some(formats::ensure_utf8_sub(Path::new(&sub_src), &at.join(format!("s.{sub_ext}"))).map_err(|e| format!("{e}|"))?.to_string_lossy().into_owned());
+        _subs = Some(nest);
+    }
+    if j.format == "copy" && mux == "matroska" {
+        instead("mkv");
+    }
+    if wish.opts.crop_mode == "auto" && m.kind == "video" && j.format != "copy" {
+        let det = formats::detect_crop(from, m.duration, m.wide, m.high, &live.stop, |g| live.take(g));
+        if live.stop.load(Relaxed) {
+            return Err(drop_part("stopped|".into()));
+        }
+        if let Some((t, b, l, r)) = det {
+            wish.opts.crop_top = t;
+            wish.opts.crop_bottom = b;
+            wish.opts.crop_left = l;
+            wish.opts.crop_right = r;
+        }
+    }
     loop {
-        let args = formats::recipe(&j.format, &m, device, wish).ok_or("nothing|")?;
-        match once(from, &args, mux, &part, &m, live, tell) {
+        let plan = formats::recipe_plan(&j.format, Some(from), &m, device, wish.clone()).ok_or("nothing|")?;
+        match once(from, &plan, mux, &part, live, tell) {
             Ok(()) => break,
             // A card can refuse a film that the processor can still make.
             Err(e) if device != Device::Cpu && !["stopped", "space", "write"].iter().any(|k| e.starts_with(k)) => {
@@ -257,9 +303,13 @@ fn settle_look(part: &Path, mux: &str) -> bool {
     n.push(part);
     engines::ask("magick", &["identify".as_ref(), "-ping".as_ref(), n.as_os_str()], Duration::from_secs(60)).is_some()
 }
-fn once(from: &Path, args: &[String], mux: &str, part: &Path, m: &media::Media, live: &Live, tell: &impl Fn(f64, f64)) -> Result<(), String> {
+fn once(from: &Path, plan: &formats::Plan, mux: &str, part: &Path, live: &Live, tell: &impl Fn(f64, f64)) -> Result<(), String> {
     let mut c = engines::command("ffmpeg");
-    c.args(["-v", "error", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-y", "-i"]).arg(from).args(args).args(["-f", mux]).arg(part);
+    c.args(["-v", "error", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-y"]).args(&plan.input_args).arg("-i").arg(from);
+    for (extra_args, extra) in &plan.extra_inputs {
+        c.args(extra_args).arg("-i").arg(extra);
+    }
+    c.args(&plan.output_args).args(["-f", mux]).arg(part);
     let (mut child, group) = engines::start(&mut c).map_err(|_| "engine|")?;
     live.take(Some(group));
     let (out, mut err) = (child.stdout.take().ok_or("engine|")?, child.stderr.take().ok_or("engine|")?);
@@ -285,7 +335,7 @@ fn once(from: &Path, args: &[String], mux: &str, part: &Path, m: &media::Media, 
             Ok(l) => match l.split_once('=') {
                 Some(("out_time_us", v)) => at = v.trim().parse::<f64>().map_or(at, |t| t / 1e6),
                 Some(("speed", v)) => speed = v.trim().trim_end_matches('x').parse().unwrap_or(speed),
-                Some(("progress", _)) => tell(if m.duration > 0.0 { (at / m.duration).clamp(0.0, 1.0) } else { 0.0 }, speed),
+                Some(("progress", _)) => tell(if plan.expected_duration > 0.0 { (at / plan.expected_duration).clamp(0.0, 1.0) } else { 0.0 }, speed),
                 _ => {}
             },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -303,8 +353,8 @@ fn once(from: &Path, args: &[String], mux: &str, part: &Path, m: &media::Media, 
     }
     // It said yes; whether the new file is whole is looked at all the same.
     let new = media::read(part).map_err(|_| why(&said))?;
-    if m.duration > 2.0 && new.duration > 0.0 && new.duration < m.duration * 0.97 - 1.0 {
-        return Err(format!("short|{}|{}", new.duration.round(), m.duration.round()));
+    if plan.expected_duration > 2.0 && new.duration > 0.0 && new.duration < plan.expected_duration * 0.97 - 1.0 {
+        return Err(format!("short|{}|{}", new.duration.round(), plan.expected_duration.round()));
     }
     Ok(())
 }
@@ -317,7 +367,7 @@ mod tests {
         if std::env::var_os("MORFZ_ENGINES").is_none() {
             unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
         }
-        run(&to.join("home"), &Job { id: 1, path: p.into(), format: f.into(), device: d, wish: Wish { quality: 0, height: 360, slow: false, side: 100, same: false }, folder: Some(to.into()), link: None }, &Live::default(), |_, _, _| (), |_| ())
+        run(&to.join("home"), &Job { id: 1, path: p.into(), format: f.into(), device: d, wish: Wish { quality: 0, height: 360, slow: false, side: 100, same: false, opts: Default::default() }, folder: Some(to.into()), link: None }, &Live::default(), |_, _, _| (), |_| ())
     }
     #[test]
     fn every_format_can_be_made_and_read_again() {
@@ -369,7 +419,7 @@ mod tests {
         // Names that ImageMagick could take for orders.
         let from = d.path().join("φωτό [1] 100% & @μία.png");
         unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
-        engines::ask("magick", &["-size".as_ref(), "300x200".as_ref(), "gradient:red-transparent".as_ref(), from.as_os_str()], Duration::from_secs(20)).unwrap();
+        own(&["-f", "lavfi", "-i", "gradients=s=300x200:c0=red:c1=0xff000000:n=2,format=rgba", "-frames:v", "1"], &from);
         for r in formats::ALL.iter().filter(|r| r.1 == "image") {
             let (p, n) = go(&from.to_string_lossy(), r.0, &d.path().join(r.0), Device::Cpu).unwrap_or_else(|e| panic!("{}: {e}", r.0));
             assert!(n > 0 && p.file_stem() == from.file_stem());
@@ -393,9 +443,9 @@ mod tests {
     #[test]
     fn what_fits_is_taken_as_it_is() {
         let m = media::read(Path::new(&format!("{M}h264_aac.mp4"))).unwrap();
-        let w = |same, height| Wish { quality: 1, height, slow: false, side: 0, same };
+        let w = |same, height| Wish { quality: 1, height, slow: false, side: 0, same, opts: Default::default() };
         let has = |id: &str, w, x: &str| formats::recipe(id, &m, Device::Cpu, w).unwrap().join(" ").contains(x);
-        assert!(has("mp4_h264", w(true, 0), "-c:v copy") && has("mp4_h264", w(true, 0), "-c:a copy") && has("m4a", w(true, 0), "-c:a copy"));
+        assert!(has("mp4_h264", w(true, 0), "-c:v copy") && has("mp4_h264", w(true, 0), "-c:a:0 copy") && has("m4a", w(true, 0), "-c:a:0 copy"));
         assert!(has("mp4_h264", w(true, 100), "libx264") && has("mp4_h264", w(false, 0), "libx264") && has("mp4_hevc", w(true, 0), "libx265"));
     }
     #[test]
@@ -408,7 +458,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let l = Live::default();
         l.stop.store(true, Relaxed);
-        let j = Job { id: 1, path: format!("{M}h264_ac3.mkv").into(), format: "mkv_vvc".into(), device: Device::Cpu, wish: Wish { quality: 2, height: 0, slow: false, side: 0, same: false }, folder: Some(d.path().into()), link: None };
+        let j = Job { id: 1, path: format!("{M}h264_ac3.mkv").into(), format: "mkv_vvc".into(), device: Device::Cpu, wish: Wish { quality: 2, height: 0, slow: false, side: 0, same: false, opts: Default::default() }, folder: Some(d.path().into()), link: None };
         let home = tempfile::tempdir().unwrap();
         assert!(run(home.path(), &j, &l, |_, _, _| (), |_| ()).unwrap_err().starts_with("stopped"));
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
@@ -417,5 +467,311 @@ mod tests {
     #[test]
     fn troubles_in_words() {
         assert!(why("x: No space left on device").starts_with("space|") && why("moov atom not found").starts_with("damaged|") && why("").starts_with("failed|"));
+    }
+    #[test]
+    fn options_work_with_ffmpeg() {
+        if std::env::var_os("MORFZ_ENGINES").is_none() {
+            unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.mkv");
+        let st = engines::command("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-vf", "drawbox=x=0:y=0:w=320:h=30:color=black:t=fill,drawbox=x=0:y=210:w=320:h=30:color=black:t=fill", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let srt = d.path().join("test [1].srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:04,000\nHello MorfZ\n").unwrap();
+
+        let home = d.path().join("home");
+        // Trim + manual crop + rotate 90 + mute
+        let j1 = Job {
+            id: 1,
+            path: src.clone(),
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options {
+                    start: Some(1.0),
+                    end: Some(4.0),
+                    crop_mode: "manual".into(),
+                    crop_top: 30,
+                    crop_bottom: 30,
+                    rotate: 90,
+                    mute: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("out1")),
+            link: None,
+        };
+        let (p1, _) = run(&home, &j1, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        let m1 = media::read(&p1).unwrap();
+        assert!((m1.duration - 3.0).abs() < 0.6, "trimmed duration: {m1:?}");
+        assert_eq!((m1.wide, m1.high), (180, 320), "cropped & rotated: {m1:?}");
+        assert!(m1.sounds.is_empty(), "muted: {m1:?}");
+
+        // Auto-crop + external SRT burn-in + filters + audio mixdown/gain/drc/loudnorm
+        let j2 = Job {
+            id: 2,
+            path: src.clone(),
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options {
+                    crop_mode: "auto".into(),
+                    denoise: "light".into(),
+                    sharpen: "light".into(),
+                    deblock: "weak".into(),
+                    grayscale: true,
+                    sub_ext: Some(srt.to_string_lossy().into_owned()),
+                    sub_burn: true,
+                    audio_mixdown: "stereo".into(),
+                    audio_gain_db: 2.0,
+                    audio_drc: true,
+                    audio_loudnorm: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("out2")),
+            link: None,
+        };
+        let (p2, _) = run(&home, &j2, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        let m2 = media::read(&p2).unwrap();
+        assert!(m2.high <= 184 && m2.high >= 170, "auto-cropped height: {m2:?}");
+        assert_eq!(m2.channels, 2);
+    }
+    #[test]
+    fn regressions_work_with_ffmpeg() {
+        if std::env::var_os("MORFZ_ENGINES").is_none() {
+            unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
+        }
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+
+        // Bug #1: Portrait rotated MP4 (coded 320x180, display_rotation -90 => display 180x320)
+        let rot_src = d.path().join("portrait.mp4");
+        let st = engines::command("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=4:size=320x180:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&rot_src)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let rot_file = d.path().join("portrait_rot.mp4");
+        let st2 = engines::command("ffmpeg")
+            .args(["-v", "error", "-y", "-display_rotation", "-90", "-i"])
+            .arg(&rot_src)
+            .args(["-c", "copy"])
+            .arg(&rot_file)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        let mr = media::read(&rot_file).unwrap();
+        assert_eq!((mr.wide, mr.high), (180, 320), "display dims after rotation: {mr:?}");
+        let jr = Job {
+            id: 10,
+            path: rot_file,
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options { crop_mode: "auto".into(), ..Default::default() },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("rot_out")),
+            link: None,
+        };
+        let (pr, _) = run(&home, &jr, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        let mro = media::read(&pr).unwrap();
+        assert_eq!((mro.wide, mro.high), (180, 320), "auto-crop must preserve portrait dims: {mro:?}");
+
+        // Bug #7 & #8 & #9: apostrophe in filename + Windows-1253 Greek external SRT + trim bounds
+        let apo_mkv = d.path().join("it's [1].mkv");
+        let srt_cp1253 = d.path().join("it's [1].srt");
+        // "1\n00:00:00,000 --> 00:00:04,000\nΚαλημέρα\n"
+        let mut sub_bytes = b"1\n00:00:00,000 --> 00:00:04,000\n".to_vec();
+        sub_bytes.extend_from_slice(&[0xCAu8, 0xE1, 0xEB, 0xE7, 0xEC, 0xDD, 0xF1, 0xE1, b'\n']);
+        fs::write(&srt_cp1253, sub_bytes).unwrap();
+        let st3 = engines::command("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-sub_charenc", "CP1253", "-i"])
+            .arg(&srt_cp1253)
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "srt"])
+            .arg(&apo_mkv)
+            .status()
+            .unwrap();
+        assert!(st3.success());
+
+        // Embedded burn-in with apostrophe in MKV path + end past duration (Bug #7 + #9)
+        let j_apo = Job {
+            id: 11,
+            path: apo_mkv.clone(),
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options {
+                    end: Some(99.0),
+                    sub_burn: true,
+                    sub_burn_track: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("apo_out")),
+            link: None,
+        };
+        let (pa, _) = run(&home, &j_apo, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        assert!(media::read(&pa).unwrap().duration >= 3.5);
+
+        // External Windows-1253 SRT with apostrophe burned in + start past duration returns trim|
+        let j_ext = Job {
+            id: 12,
+            path: apo_mkv.clone(),
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options {
+                    start: Some(1.0),
+                    sub_ext: Some(srt_cp1253.to_string_lossy().into_owned()),
+                    sub_burn: true,
+                    audio_tracks: Some(vec![]), // Bug #3: empty => muted
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("ext_out")),
+            link: None,
+        };
+        let (pe, _) = run(&home, &j_ext, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        let me = media::read(&pe).unwrap();
+        assert!(me.sounds.is_empty(), "empty audio_tracks should mute: {me:?}");
+
+        let j_trim = Job {
+            id: 13,
+            path: apo_mkv.clone(),
+            format: "mp4_h264".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options { start: Some(99.0), ..Default::default() },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("trim_out")),
+            link: None,
+        };
+        assert_eq!(run(&home, &j_trim, &Live::default(), |_, _, _| (), |_| ()).unwrap_err(), "trim|");
+
+        // Bug #6: explicit copy mode with audio_gain_db re-encodes audio cleanly
+        let j_copy_fx = Job {
+            id: 14,
+            path: apo_mkv,
+            format: "copy".into(),
+            device: Device::Cpu,
+            wish: Wish {
+                quality: 0,
+                opts: formats::Options { audio_gain_db: 3.0, sub_burn: true, sub_burn_track: Some(2), ..Default::default() },
+                ..Default::default()
+            },
+            folder: Some(d.path().join("copy_out")),
+            link: None,
+        };
+        let (pc, _) = run(&home, &j_copy_fx, &Live::default(), |_, _, _| (), |_| ()).unwrap();
+        let mc = media::read(&pc).unwrap();
+        assert!(!mc.sounds.is_empty() && !mc.texts.is_empty(), "copy with fx keeps sub track and audio: {mc:?}");
+    }
+    fn own(engine: &[&str], to: &Path) {
+        unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
+        assert!(engines::command("ffmpeg").args(["-v", "error", "-y"]).args(engine).arg(to).status().unwrap().success());
+    }
+    fn job(path: &Path, format: &str, to: &Path, opts: formats::Options) -> Job {
+        Job { id: 1, path: path.into(), format: format.into(), device: Device::Cpu, wish: Wish { quality: 1, opts, ..Default::default() }, folder: Some(to.into()), link: None }
+    }
+    #[test]
+    fn same_quality_never_makes_a_sound_anew() {
+        use formats::{AudioTrackOpt, Options};
+        let d = tempfile::tempdir().unwrap();
+        let film = d.path().join("ήχοι.mkv");
+        own(&["-f", "lavfi", "-i", "testsrc=s=160x120:d=2", "-f", "lavfi", "-i", "sine=d=2", "-map", "0", "-map", "1", "-map", "1", "-pix_fmt", "yuv420p", "-c:a:0", "aac", "-c:a:1", "flac"], &film);
+        let said = std::cell::RefCell::new(vec![]);
+        let mut n = 0;
+        let mut go = |o: Options| { n += 1; said.borrow_mut().clear(); let (p, _) = run(&d.path().join("home"), &job(&film, "copy", &d.path().join(n.to_string()), o), &Live::default(), |_, _, _| (), |x| said.borrow_mut().push(x.to_string())).unwrap(); (p.extension().unwrap().to_string_lossy().into_owned(), media::read(&p).unwrap().audio_tracks.into_iter().map(|t| t.codec).collect::<Vec<_>>(), said.borrow().join("")) };
+        let of = |e: &str, l: &[&str], s: &str| (e.to_string(), l.iter().map(|x| x.to_string()).collect::<Vec<_>>(), s.to_string());
+        assert_eq!(go(Options::default()), of("mkv", &["aac", "flac"], "mkv"), "both as they were, and it is told");
+        let only = |index, gain_db| Options { audio_tracks: Some(vec![AudioTrackOpt { index, gain_db, ..Default::default() }]), ..Default::default() };
+        assert_eq!(go(only(1, 0.0)), of("mp4", &["aac"], ""), "what is left out does not matter");
+        assert_eq!(go(only(2, 0.0)), of("mkv", &["flac"], "mkv"));
+        assert_eq!(go(only(2, 3.0)), of("mp4", &["aac"], ""), "made anew only when something is done to it");
+        assert_eq!(go(Options { mute: true, ..Default::default() }), of("mp4", &[], ""));
+    }
+    #[test]
+    fn the_copy_of_a_subtitle_is_written_down() {
+        let d = tempfile::tempdir().unwrap();
+        let (film, home, out) = (d.path().join("μ.mkv"), d.path().join("home"), d.path().join("out"));
+        own(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:d=20", "-pix_fmt", "yuv420p", "-preset", "ultrafast"], &film);
+        let with = |s: &str| formats::Options { sub_ext: Some(d.path().join(s).to_string_lossy().into_owned()), sub_burn: true, ..Default::default() };
+        assert_eq!(run(&home, &job(&film, "mp4_h264", &out, with("none.srt")), &Live::default(), |_, _, _| (), |_| ()), Err("nosub|".into()));
+        fs::write(d.path().join("a.srt"), "1\n00:00:00,000 --> 00:00:04,000\nα\n").unwrap();
+        let l = Live::default();
+        std::thread::scope(|s| {
+            let j = job(&film, "mkv_vvc", &out, with("a.srt"));
+            let (l, home) = (&l, &home);
+            let h = s.spawn(move || run(home, &j, l, |_, _, _| (), |_| ()));
+            let subs = || fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".subs.morfz"));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while l.group.lock().unwrap().is_none() && std::time::Instant::now() < end { std::thread::sleep(Duration::from_millis(20)); }
+            let at = subs().expect("beside the settings, not in the user's folder");
+            assert!(fs::read_dir(&out).unwrap().flatten().all(|e| e.path().extension().is_some_and(|x| x == "morfz")));
+            assert_eq!(fs::read_dir(home.join("halves")).unwrap().count(), 2, "the film and the subtitle");
+            l.stop.store(true, Relaxed);
+            assert!(h.join().unwrap().is_err() && !at.exists());
+            assert_eq!(fs::read_dir(home.join("halves")).unwrap().count(), 0);
+            // The same after a crash: only the note tells of it.
+            fs::create_dir(&at).unwrap();
+            fs::write(at.join("s.srt"), "x").unwrap();
+            fs::write(home.join("halves").join(format!("{}-99.json", *MARK)), serde_json::to_vec(at.to_str().unwrap()).unwrap()).unwrap();
+            halves::tidy(home);
+            assert!(!at.exists());
+        });
+    }
+    #[test]
+    fn a_pause_holds_pictures_too() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("big.png");
+        own(&["-f", "lavfi", "-i", "testsrc2=s=3000x2400,noise=alls=40", "-frames:v", "1"], &from);
+        let l = Live::default();
+        std::thread::scope(|s| {
+            // Paused before it begins, as between two photos of an album.
+            l.hold(true);
+            let j = job(&from, "avif", &d.path().join("out"), Default::default());
+            let (l, home) = (&l, d.path().join("home"));
+            let h = s.spawn(move || run(&home, &j, l, |_, _, _| (), |_| ()));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while l.group.lock().unwrap().is_none() && std::time::Instant::now() < end { std::thread::sleep(Duration::from_millis(10)); }
+            std::thread::sleep(Duration::from_secs(9));
+            assert!(!h.is_finished(), "it waits");
+            for on in [false, true, true, false] { l.hold(on); std::thread::sleep(Duration::from_millis(100)); }
+            assert!(h.join().unwrap().is_ok(), "and goes on");
+        });
+    }
+    #[test]
+    fn a_name_that_is_too_long_is_made_to_fit() {
+        let d = tempfile::tempdir().unwrap();
+        for c in ["Ω", "😺"] {
+            let stem = c.repeat(251 / c.encode_utf16().count());
+            let units = |p: &Path| p.file_name().unwrap().to_string_lossy().encode_utf16().count();
+            for want in ["", " (2)", " (3)"] {
+                let part = d.path().join("part");
+                fs::write(&part, "x").unwrap();
+                let p = settle(&part, d.path(), &stem, "webm").unwrap();
+                assert!(p.exists() && units(&p) <= 255 && p.to_string_lossy().ends_with(&format!("{want}.webm")), "{want}");
+            }
+        }
+        assert_eq!(fit("film", ".mp4"), "film.mp4");
     }
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/MorfZ-portable with its zip, and dist/MorfZ-Setup.exe. The engines (see README) lie in ./engines and are not in git.
-set -e; cd "$(dirname "$0")/.."; root=$(pwd -W 2>/dev/null || pwd); D=dist/MorfZ-portable T=target/pack; cargo build --release -p morfz
+set -e; cd "$(dirname "$0")/.."; root=$(pwd -W 2>/dev/null || pwd); cp tools/policy.xml engines/policy.xml; D=dist/MorfZ-portable T=target/pack; cargo build --release -p morfz
 rm -rf $D $T; mkdir -p $D $T; cp target/release/morfz.exe $D/MorfZ.exe; cp -r engines $D/; cp LICENSE $D/GPL.txt; cp docs/Licences.txt $D/
 echo "MorfZ keeps its settings in the data folder here while this file exists." > $D/portable
 zip() { python -I -c "import sys,zipfile,os

@@ -1,5 +1,6 @@
 //! Signing in on the sites themselves. The user types into the site's own page; MorfZ never sees a password.
 //! Only the cookies of that site are kept, locked by Windows to this user on this PC.
+use crate::halves;
 use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU32, Ordering::Relaxed}};
 use tauri::webview::Cookie;
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData}};
@@ -48,7 +49,7 @@ fn place(home: &Path, id: &str) -> PathBuf {
     home.join("accounts").join(format!("{id}.bin"))
 }
 pub fn signed(home: &Path) -> Vec<&'static str> {
-    SITES.iter().filter(|s| place(home, s.id).is_file()).map(|s| s.id).collect()
+    SITES.iter().filter(|s| place(home, s.id).metadata().is_ok_and(|m| m.is_file() && m.len() > 0)).map(|s| s.id).collect()
 }
 pub fn forget(home: &Path, id: &str) -> Result<(), String> {
     let p = place(home, site(id).ok_or("site")?.id);
@@ -66,30 +67,41 @@ pub fn text(s: &Site, l: &[Cookie]) -> String {
 fn proves(s: &Site, t: &str) -> bool {
     t.lines().any(|l| { let v: Vec<_> = l.split('\t').collect(); v.len() == 7 && v[5] == s.proof && !v[6].trim().is_empty() })
 }
+/// "notsigned" when nobody is, "lock" when Windows could not lock them; then the ones from before stay as they are.
 pub fn keep(home: &Path, s: &Site, t: &str) -> Result<(), String> {
+    keep_with(home, s, t, |d| change(d, true))
+}
+fn keep_with(home: &Path, s: &Site, t: &str, lock: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Result<(), String> {
     // Of a file from outside only this site's lines are taken.
     let own: String = t.lines().filter(|l| { let v: Vec<_> = l.split('\t').collect(); v.len() == 7 && under(v[0].trim_start_matches("#HttpOnly_").trim_start_matches('.'), s.domain) }).map(|l| l.trim_end_matches('\r').to_string() + "\n").collect();
     if !proves(s, &own) {
         return Err("notsigned".into());
     }
-    let to = place(home, s.id);
-    fs::create_dir_all(to.parent().unwrap()).and_then(|_| fs::write(&to, change(own.as_bytes(), true).unwrap_or_default())).map_err(|e| e.to_string())
+    let locked = lock(own.as_bytes()).filter(|b| !b.is_empty()).ok_or("lock")?;
+    static N: AtomicU32 = AtomicU32::new(0);
+    let (to, new) = (place(home, s.id), place(home, &format!("{}-{}-{}", s.id, *halves::MARK, N.fetch_add(1, Relaxed))));
+    // Whole beside the old one first, so that a power cut cannot leave half of one.
+    let r = fs::create_dir_all(to.parent().unwrap()).and_then(|_| fs::write(&new, locked)).and_then(|_| fs::rename(&new, to));
+    r.map_err(|_| { let _ = fs::remove_file(new); "lock".into() })
 }
 /// The cookies as a file for one run of a tool; gone right after it.
 pub struct Lent {
     pub path: PathBuf,
     home: PathBuf,
     site: &'static Site,
+    /// Written down like a half file: they are not locked, and a crash must not leave them.
+    _note: Option<halves::Note>,
 }
 pub fn lend(home: &Path, url: &str) -> Option<Lent> {
     static N: AtomicU32 = AtomicU32::new(0);
     let site = site_of(url)?;
     let t = change(&fs::read(place(home, site.id)).ok()?, false)?;
     let dir = std::env::temp_dir().join(format!("MorfZ-{}", std::process::id()));
-    let path = dir.join(format!("c{}.txt", N.fetch_add(1, Relaxed)));
+    let path = dir.join(format!("{}-c{}.morfz", *halves::MARK, N.fetch_add(1, Relaxed)));
     fs::create_dir_all(&dir).ok()?;
-    fs::write(&path, [b"# Netscape HTTP Cookie File\n", &t[..]].concat()).ok()?;
-    Some(Lent { path, home: home.into(), site })
+    let lent = Lent { _note: halves::note(home, &path), path, home: home.into(), site };
+    fs::write(&lent.path, [b"# Netscape HTTP Cookie File\n", &t[..]].concat()).ok()?;
+    Some(lent)
 }
 impl Drop for Lent {
     fn drop(&mut self) {
@@ -127,5 +139,39 @@ mod tests {
         for (u, s) in [("https://m.youtube.com/watch?v=1", Some("youtube")), ("https://vm.tiktok.com/x/", Some("tiktok")), ("https://fb.watch/x", Some("facebook")), ("https://evilyoutube.com/", None), ("https://youtube.com.evil.org/", None), ("file:///c:/x", None)] {
             assert_eq!(site_of(u).map(|s| s.id), s, "{u}");
         }
+    }
+    #[test]
+    fn a_lock_that_fails_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (y, h) = (site("youtube").unwrap(), d.path());
+        let t = |v: &str| format!(".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\t{v}\n");
+        assert_eq!(keep_with(h, y, &t("first"), |_| None), Err("lock".into()));
+        assert!(signed(h).is_empty(), "no empty file that looks like somebody");
+        keep(h, y, &t("first")).unwrap();
+        let was = fs::read(place(h, "youtube")).unwrap();
+        for bad in [None, Some(vec![])] {
+            assert_eq!(keep_with(h, y, &t("second"), |_| bad.clone()), Err("lock".into()));
+        }
+        assert_eq!(fs::read(place(h, "youtube")).unwrap(), was);
+        assert_eq!(fs::read_dir(h.join("accounts")).unwrap().count(), 1, "nothing half stays");
+        fs::write(place(h, "tiktok"), "").unwrap();
+        assert_eq!(signed(h), ["youtube"], "an empty one of an older version counts for nobody");
+    }
+    #[test]
+    fn unlocked_cookies_do_not_outlive_a_crash() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        keep(h, site("youtube").unwrap(), ".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tsecret\n").unwrap();
+        let l = lend(h, "https://youtu.be/x").unwrap();
+        halves::tidy(h);
+        assert!(l.path.exists(), "in use, also seen from another MorfZ");
+        // As after a power cut: the file and its note are there, and nobody holds the note.
+        let (path, note) = (l.path.clone(), fs::read_dir(h.join("halves")).unwrap().flatten().next().unwrap().path());
+        drop(l);
+        assert!(!path.exists() && !note.exists());
+        fs::write(&path, "secret").unwrap();
+        fs::write(&note, serde_json::to_vec(path.to_str().unwrap()).unwrap()).unwrap();
+        halves::tidy(h);
+        assert!(!path.exists() && !note.exists());
     }
 }

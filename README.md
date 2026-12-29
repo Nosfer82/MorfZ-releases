@@ -26,6 +26,7 @@ You need Windows 10 or 11 (64-bit).
 ## What it can do
 - **18 formats for video, 12 for sound, 16 for pictures,** each with what speaks for and against it. New ones such as H.266 and APV are marked.
 - **Reads** whatever FFmpeg and ImageMagick read: more than 350 kinds of films and sounds, HEIC, SVG, Photoshop files and the RAW files of cameras. Not films with copy protection (DRM).
+- **Options** for all files or for a single one: cut out a piece by time or chapter, crop (also black bars by itself), rotate, flip, borders, filters against noise and interlacing, frame rate, HDR to SDR. Choose the sound tracks and set their loudness; choose, add or burn in subtitles, also old Greek ones that are not UTF-8.
 - **Links:** paste one or many from YouTube, Facebook, TikTok and the other sites that yt-dlp and gallery-dl know, also playlists. What already comes in the wanted format is not made again.
 - **Your own account** for what only you can see: you sign in on the site's own page in a window of its own. MorfZ never sees the password, keeps only that site's cookies, locked to your Windows account, and uses them only where you press "With my account".
 - **Checks your PC:** tries NVIDIA, Intel, AMD and the processor for real, suggests who does what, and you can change it.
@@ -60,7 +61,7 @@ Rust, Tauri 2 and FFmpeg. GPL 3.
 
 | Do | How |
 |---|---|
-| Engines | into `engines`: the `bin` of `ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip` from [BtbN](https://github.com/BtbN/FFmpeg-Builds) without `ffplay.exe`, `magick.exe`, `*.xml` and `sRGB.icc` of the portable [ImageMagick](https://github.com/ImageMagick/ImageMagick/releases) Q16-HDRI, `deno.exe`, `gallery-dl.exe`, and `yt-dlp_win.zip` unpacked in `engines/yt-dlp` |
+| Engines | into `engines`: the `bin` of `ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip` from [BtbN](https://github.com/BtbN/FFmpeg-Builds) without `ffplay.exe`, `magick.exe`, `*.xml` and `sRGB.icc` (with `tools/policy.xml` in the place of its `policy.xml`; `pack.sh` puts it there) of the portable [ImageMagick](https://github.com/ImageMagick/ImageMagick/releases) Q16-HDRI, `deno.exe`, `gallery-dl.exe`, and `yt-dlp_win.zip` unpacked in `engines/yt-dlp` |
 | Licences | `python tools/licences.py` after a change of the crates; `docs/PARTS.txt` is its first part |
 | Unit tests | `cargo test` with `MORFZ_ENGINES` set to that folder (samples in `E:\study\samples`) |
 | Window tests | `cargo build --profile quick`, then `node tools/window_test.mjs [folder for pictures]`; `REAL=1` also uses the mouse and the real sites |

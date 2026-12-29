@@ -1,6 +1,6 @@
 //! Pictures, with ImageMagick: photos, camera RAW, drawings.
-use crate::{engines, formats::Wish, media::Media};
-use std::{ffi::OsString, path::Path, sync::atomic::AtomicBool, time::Duration};
+use crate::{engines, formats::Wish, jobs::Live, media::Media};
+use std::{ffi::OsString, path::Path, time::Duration};
 
 /// What cameras write. It can only be read: nobody can make a real RAW out of a finished picture.
 pub const RAW: &str = "3fr arw cr2 cr3 crw dcr dng erf fff iiq k25 kdc mdc mef mos mrw nef nrw orf pef raf raw rmf rw2 rwl sr2 srf srw sti x3f";
@@ -10,7 +10,9 @@ pub fn known(p: &Path) -> bool {
 }
 /// The first picture in a file; a name of its own may hold brackets, which would be read as a choice.
 fn first(p: &Path) -> OsString {
-    let mut s = p.as_os_str().to_owned();
+    // Asked by the plain name, ImageMagick would look for Inkscape on the PC; this is the drawing inside itself.
+    let mut s = OsString::from(if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) { "rsvg:" } else { "" });
+    s.push(p);
     s.push("[0]");
     s
 }
@@ -59,10 +61,35 @@ pub fn recipe(id: &str, mux: &str, m: &Media, w: Wish, from: &Path, to: &Path) -
     a.push(out);
     a
 }
-pub fn make(args: Vec<OsString>, stop: &AtomicBool) -> Result<(), String> {
-    match engines::talk(engines::command("magick").args(args), Duration::from_secs(900), stop) {
+pub fn make(args: Vec<OsString>, live: &Live) -> Result<(), String> {
+    match engines::talk_held(engines::command("magick").args(args), Duration::from_secs(900), &live.stop, &|| live.held(), |g| live.take(g)) {
         Some((true, ..)) => Ok(()),
         Some((_, _, e)) => Err(e),
         None => Err(String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ENGINES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines");
+    /// What MorfZ offers is tried in `jobs.rs`; here is what must stay shut, and what drawings need.
+    #[test]
+    fn only_pictures_are_read() {
+        unsafe { std::env::set_var("MORFZ_ENGINES", ENGINES) };
+        assert_eq!(std::fs::read_to_string(Path::new(ENGINES).join("policy.xml")).unwrap(), include_str!("../../../tools/policy.xml"), "tools/pack.sh puts it there");
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n);
+        let ask = |from: &str, to: &str| engines::ask("magick", &[from, &at(to).to_string_lossy()], Duration::from_secs(20)).is_some();
+        std::fs::write(at("t.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs><rect width="120" height="60" fill="url(#g)"/><text x="9" y="40" font-size="30">Γεια</text></svg>"##).unwrap();
+        let drawn = first(&at("t.svg")).to_string_lossy().into_owned();
+        assert!(read(&at("t.svg")).is_ok_and(|m| (m.wide, m.high) == (120, 60)) && ask(&drawn, "t.png") && at("t.png").metadata().unwrap().len() > 500);
+        // A drawing in ImageMagick's own language, a page, a list of files and an address: also under the name of a photo.
+        std::fs::write(at("list.txt"), at("t.png").to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(at("a.jpg"), "push graphic-context\nviewbox 0 0 9 9\nfill red rectangle 0,0 9,9\npop graphic-context\n").unwrap();
+        std::fs::write(at("b.jpg"), "%!PS-Adobe-3.0\n%%BoundingBox: 0 0 9 9\nshowpage\n").unwrap();
+        for bad in [at("a.jpg").to_string_lossy().into_owned(), at("b.jpg").to_string_lossy().into_owned(), format!("mvg:{}", at("a.jpg").display()), format!("text:{}", at("list.txt").display()), format!("msl:{}", at("list.txt").display()), format!("@{}", at("list.txt").display()), "label:x".into(), "https://127.0.0.1:9/x.png".into(), "clipboard:".into(), "screenshot:".into()] {
+            assert!(!ask(&bad, "no.png") && !at("no.png").exists(), "{bad}");
+        }
     }
 }
