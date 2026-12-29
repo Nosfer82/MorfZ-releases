@@ -11,7 +11,8 @@ const keep = { set, save: () => save(), busy: () => S.running, close: async () =
 const S = { list: [], next: 1, shown: 'all', tab: 'video', on: null, every: false, running: false, held: false, check: null, advice: null, version: '', codecs: {}, accounts: [], downloads: '' };
 const base = p => p.split(/[\\/]/).filter(Boolean).pop() ?? p, nameOf = id => pick(FORMATS[id].name);
 let saving; const save = () => { clearTimeout(saving); saving = setTimeout(saveNow, 250); }, saveNow = () => { clearTimeout(saving); return invoke('save', { value: set }).catch(e => console.warn(e)); };
-let quiet; const say = (text, ms = 4500) => { const s = $('#say'); s.textContent = text; s.hidden = false; clearTimeout(quiet); quiet = setTimeout(() => { s.hidden = true; }, ms); };
+/** What must not be missed stays for a while, also when other words come after it. */
+let quiet, kept = []; const say = (text, ms = 4500, must = false) => { const s = $('#say'); if (must && !kept.includes(text)) kept.push(text); s.textContent = (must ? kept : [...kept, text]).join(' · '); s.hidden = false; clearTimeout(quiet); quiet = setTimeout(() => { s.hidden = true; kept = []; }, kept.length ? Math.max(ms, 15000) : ms); };
 const clock = s => { s = Math.round(s); const p = n => String(n).padStart(2, '0'); return s >= 3600 ? `${Math.floor(s / 3600)}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}` : `${Math.floor(s / 60)}:${p(s % 60)}`; };
 export const size = b => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let n = 0; while (b >= 1000 && n < 4) { b /= 1024; n++; } return new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: b < 10 && n ? 1 : 0 }).format(b) + ' ' + u[n]; };
 const CODEC = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1', vp9: 'VP9', vvc: 'H.266', mpeg2video: 'MPEG-2', mpeg4: 'MPEG-4', prores: 'ProRes', aac: 'AAC', mp3: 'MP3', opus: 'Opus', flac: 'FLAC', vorbis: 'Vorbis', ac3: 'AC3' };
@@ -99,7 +100,7 @@ async function mine(f) { const site = siteOf(f.url); if (!S.accounts.includes(si
 on('found', x => {
   const f = S.list.find(y => y.id === x.id); if (!f) return; if (x.error) { f.error = x.error; return draw(); }
   const all = x.list.filter((y, n) => !S.list.some(z => z !== f && z.url === y.url) || !n).map((y, n) => ({ id: n ? S.next++ : f.id, path: '', url: x.list.length > 1 || !y.url ? y.url : f.url, link: y, media: { kind: y.kind, duration: y.duration, wide: y.wide, high: y.high, bytes: 0, video: '', audio: '' }, format: null, account: f.account }));
-  S.list.splice(S.list.indexOf(f), 1, ...all); if (S.list.length === all.length) S.tab = all[0].media.kind; if (x.list.length > 1) say(t('n_found', x.list.length)); draw();
+  S.list.splice(S.list.indexOf(f), 1, ...all); if (S.list.length === all.length) S.tab = all[0].media.kind; if (x.more) say(x.list[0].kind === 'image' ? t('more_photos', 200) : t('more_films', 300), 0, true); else if (x.list.length > 1) say(t('n_found', x.list.length)); draw();
 });
 /** Signing in and out. The password is typed on the site's own page. */
 function accounts(only) {
@@ -109,7 +110,7 @@ function accounts(only) {
 }
 on('account', x => { if (S.hearAccount) S.hearAccount(x); else S.accounts = x.signed; });
 /** Files are shown as soon as they have been read. */
-async function add(paths) { const first = S.next; S.next += 5001; S.pending = { n: 0, good: 0 }; const n = await invoke('add', { paths, first }); if (!n) say(t('none_in')); else S.pending.of = n; }
+async function add(paths) { const first = S.next; S.next += 5001; S.pending = { n: 0, good: 0 }; const [n, more] = await invoke('add', { paths, first }); if (more) say(t('more_files', n), 0, true); if (!n) say(t('none_in')); else S.pending.of = n; }
 function clear() { S.list = S.list.filter(busy); S.on = null; draw(); }
 async function go(some) {
   const l = (some ?? S.list).filter(f => can(f) && !busy(f)); if (!l.length) return; S.held = false; S.running = true; S.batch = [...(S.batch ?? []).filter(busy), ...l];

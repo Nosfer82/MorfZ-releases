@@ -16,6 +16,9 @@ pub struct Found {
     /// How many photos.
     pub count: u32,
 }
+/// The most that one link gives. One more is asked for, to know whether there is more.
+const FILMS: usize = 300;
+const ALBUM: usize = 200;
 const PHOTOS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic"];
 
 /// Only real addresses of the web: nothing that a tool could take for an option or a file.
@@ -33,9 +36,9 @@ fn film(home: &Path, cookies: Option<&Path>) -> Command {
     }
     c
 }
-fn photos(cookies: Option<&Path>) -> Command {
+fn photos(cookies: Option<&Path>, most: usize) -> Command {
     let mut c = engines::command("gallery-dl");
-    c.args(["--config-ignore", "--no-input", "--range", "1-200"]);
+    c.args(["--config-ignore", "--no-input", "--range", &format!("1-{most}")]);
     if let Some(p) = cookies {
         c.arg("--cookies").arg(p).args(["--sleep-request", "1-3"]);
     }
@@ -62,47 +65,53 @@ fn one(v: &Value, asked: &str) -> Found {
     let sound = ["Soundcloud", "Bandcamp"].iter().any(|s| site.starts_with(s));
     Found { url: v["webpage_url"].as_str().or(v["url"].as_str()).filter(|u| u.starts_with("http")).unwrap_or(asked).into(), title: text(&v["title"]).unwrap_or_else(|| asked.into()), site, kind: if film && !sound { "video" } else { "audio" }.into(), duration: n("duration"), wide: n("width") as u32, high: n("height") as u32, count: 0 }
 }
-fn flat(v: &Value, asked: &str, out: &mut Vec<Found>) {
+/// Says whether a list had more than is taken from it.
+fn flat(v: &Value, asked: &str, out: &mut Vec<Found>) -> bool {
     match v["entries"].as_array() {
-        Some(l) => l.iter().filter(|e| e.is_object()).for_each(|e| flat(e, asked, out)),
-        None => out.push(one(v, asked)),
+        Some(l) => l.iter().take(FILMS).filter(|e| e.is_object()).fold(l.len() > FILMS, |more, e| flat(e, asked, out) || more),
+        None => {
+            out.push(one(v, asked));
+            false
+        }
     }
 }
-fn album(j: &Value, asked: &str) -> Result<Found, String> {
+fn album(j: &Value, asked: &str) -> Result<(Found, bool), String> {
     let l = j.as_array().ok_or("link|")?;
-    let files: Vec<_> = l.iter().filter(|x| x[0] == 3 && x[2]["extension"].as_str().is_some_and(|e| PHOTOS.contains(&e.to_lowercase().as_str()))).collect();
+    // The same ones that will be fetched; a short film between them counts for the tool, but is no photo.
+    let all = || l.iter().filter(|x| x[0] == 3);
+    let files: Vec<_> = all().take(ALBUM).filter(|x| x[2]["extension"].as_str().is_some_and(|e| PHOTOS.contains(&e.to_lowercase().as_str()))).collect();
     let Some(f) = files.first() else {
         return Err(l.iter().find(|x| x[0] == -1).map_or("nolink|".into(), |e| why(&e[1].to_string())));
     };
     let m = &f[2];
     let title = ["title", "desc", "description", "caption", "content", "filename"].iter().filter_map(|k| text(&m[k])).find(|t| !["photos", "timeline photos", "mobile uploads"].contains(&t.to_lowercase().as_str())).unwrap_or_else(|| asked.into());
     let n = |k: &str| m[k].as_u64().unwrap_or(0) as u32;
-    Ok(Found { url: asked.into(), title: title.chars().take(120).collect(), site: m["category"].as_str().unwrap_or("").into(), kind: "image".into(), wide: n("width"), high: n("height"), count: files.len() as u32, ..Default::default() })
+    Ok((Found { url: asked.into(), title: title.chars().take(120).collect(), site: m["category"].as_str().unwrap_or("").into(), kind: "image".into(), wide: n("width"), high: n("height"), count: files.len() as u32, ..Default::default() }, all().count() > ALBUM))
 }
-/// What is behind a link; a playlist gives each of its films, at most 300.
-pub fn look(home: &Path, url: &str, account: bool, stop: &AtomicBool) -> Result<Vec<Found>, String> {
+/// What is behind a link, and whether there is more than that; a playlist gives each of its films.
+pub fn look(home: &Path, url: &str, account: bool, stop: &AtomicBool) -> Result<(Vec<Found>, bool), String> {
     let url = proper(url).ok_or("nolink|")?;
     let lent = if account { Some(accounts::lend(home, &url).ok_or("login|")?) } else { None };
     let cookies = lent.as_ref().map(|l| l.path.as_path());
-    let pictures = || -> Result<Found, String> {
-        let (_, out, err) = engines::talk(photos(cookies).args(["-j", "--", &url]), Duration::from_secs(90), stop).ok_or("offline|")?;
-        serde_json::from_slice::<Value>(&out).map_err(|_| why(&err)).and_then(|j| album(&j, &url))
+    let pictures = || -> Result<(Vec<Found>, bool), String> {
+        let (_, out, err) = engines::talk(photos(cookies, ALBUM + 1).args(["-j", "--", &url]), Duration::from_secs(90), stop).ok_or("offline|")?;
+        serde_json::from_slice::<Value>(&out).map_err(|_| why(&err)).and_then(|j| album(&j, &url)).map(|(f, more)| (vec![f], more))
     };
     // TikTok's photo posts look like a sound to the film tool.
     if url.contains("tiktok.com") && url.contains("/photo/") && let Ok(f) = pictures() {
-        return Ok(vec![f]);
+        return Ok(f);
     }
-    let (ok, out, err) = engines::talk(film(home, cookies).args(["-J", "--flat-playlist", "-I", "1:300", "--", &url]), Duration::from_secs(90), stop).ok_or("offline|")?;
+    let (ok, out, err) = engines::talk(film(home, cookies).args(["-J", "--flat-playlist", "-I", &format!("1:{}", FILMS + 1), "--", &url]), Duration::from_secs(90), stop).ok_or("offline|")?;
     if let Some(v) = Some(&out).filter(|_| ok).and_then(|o| serde_json::from_slice::<Value>(o).ok()).filter(|v| !v.is_null()) {
         let mut l = vec![];
-        flat(&v, &url, &mut l);
+        let more = flat(&v, &url, &mut l);
         // The film tool takes a lone photo for a film, and a TikTok photo post for a sound.
         let photo = v["ext"].as_str().is_some_and(|e| PHOTOS.contains(&e.to_lowercase().as_str()));
         if l.len() == 1 && (photo || l[0].kind == "audio" && url.contains("tiktok.com")) && let Ok(f) = pictures() {
-            return Ok(vec![f]);
+            return Ok(f);
         }
         if !l.is_empty() {
-            return Ok(l);
+            return Ok((l, more));
         }
     }
     let e = why(&err);
@@ -110,7 +119,7 @@ pub fn look(home: &Path, url: &str, account: bool, stop: &AtomicBool) -> Result<
         return Err(e);
     }
     match pictures() {
-        Ok(f) => Ok(vec![f]),
+        Ok(f) => Ok(f),
         Err(p) if e.starts_with("nolink") => Err(p),
         Err(_) => Err(e),
     }
@@ -122,7 +131,7 @@ pub fn fetch(home: &Path, url: &str, account: bool, image: bool, format: &str, h
     let lent = if account { Some(accounts::lend(home, &url).ok_or("login|")?) } else { None };
     let cookies = lent.as_ref().map(|l| l.path.as_path());
     let row = formats::row(format).ok_or("failed|")?;
-    let mut c = if image { photos(cookies) } else { film(home, cookies) };
+    let mut c = if image { photos(cookies, ALBUM) } else { film(home, cookies) };
     if image {
         c.arg("-D").arg(dir).args(["--no-mtime", "--", &url]);
     } else {
@@ -184,7 +193,7 @@ pub fn renew() -> Result<String, String> {
     let no = AtomicBool::new(false);
     let mut bad = None;
     for n in ["yt-dlp", "gallery-dl"] {
-        match engines::talk(engines::command(n).args([if n == "yt-dlp" { "--ignore-config" } else { "--config-ignore" }, "-U"]), Duration::from_secs(240), &no) {
+        match engines::talk(engines::command(n).args([engines::alone(n), "-U"]), Duration::from_secs(240), &no) {
             Some((true, ..)) => {}
             Some((_, _, e)) => bad = Some(why(&e)),
             None => bad = Some("offline|".into()),
@@ -210,9 +219,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let no = AtomicBool::new(false);
         let u = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-        let l = look(d.path(), u, false, &no).unwrap();
+        let l = look(d.path(), u, false, &no).unwrap().0;
         assert!(l.len() == 1 && l[0].title.contains("Big Buck Bunny") && l[0].kind == "video" && l[0].duration > 600.0, "{l:?}");
-        let p = look(d.path(), "https://commons.wikimedia.org/wiki/File:Fronalpstock_big.jpg", false, &no).unwrap();
+        let p = look(d.path(), "https://commons.wikimedia.org/wiki/File:Fronalpstock_big.jpg", false, &no).unwrap().0;
         assert!(p[0].kind == "image" && p[0].count == 1, "{p:?}");
         assert!(look(d.path(), "https://www.youtube.com/watch?v=xxxxxxxxxxx", false, &no).is_err());
         let last = std::cell::Cell::new(0.0);
@@ -227,6 +236,15 @@ mod tests {
         }
     }
     #[test]
+    fn more_than_is_taken_is_told() {
+        let films = |n: usize| json!({"entries": (0..n).map(|i| json!({"title": "f", "url": format!("https://x/{i}")})).collect::<Vec<_>>()});
+        let take = |v: &Value| { let mut l = vec![]; let more = flat(v, "https://x", &mut l); (l.len(), more) };
+        assert_eq!([take(&films(FILMS)), take(&films(FILMS + 1))], [(300, false), (300, true)]);
+        assert_eq!(take(&json!({"entries": [films(2), films(FILMS + 1)]})), (302, true), "a list in a list");
+        let photos = |n: usize| album(&(0..n).map(|i| json!([3, format!("https://i/{i}"), {"extension": if i == 0 { "mp4" } else { "jpg" }}])).collect(), "https://t").map(|(f, more)| (f.count, more)).unwrap();
+        assert_eq!([photos(ALBUM), photos(ALBUM + 1)], [(199, false), (199, true)], "only what will be fetched is counted");
+    }
+    #[test]
     fn troubles_and_kinds() {
         for (s, k) in [("ERROR: [youtube] x: Private video. Sign in if you've been granted access", "login"), ("ERROR: Unsupported URL: https://x", "nolink"), ("ERROR: This video is DRM protected", "drm"), ("ERROR: Unable to download: [Errno 11001] getaddrinfo failed", "offline"), ("ERROR: Video unavailable", "gone"), ("ERROR: HTTP Error 429: Too Many Requests", "many")] {
             assert!(why(s).starts_with(&format!("{k}|")), "{s}: {}", why(s));
@@ -235,9 +253,9 @@ mod tests {
         flat(&json!({"entries": [{"title": "a  b", "url": "https://x/1", "duration": 5}, null, {"entries": [{"title": "c", "url": "https://x/2"}]}]}), "https://x", &mut l);
         assert_eq!(l.iter().map(|f| (f.title.as_str(), f.url.as_str(), f.kind.as_str())).collect::<Vec<_>>(), [("a b", "https://x/1", "video"), ("c", "https://x/2", "video")]);
         assert_eq!(one(&json!({"title": "s", "formats": [{"vcodec": "none", "acodec": "mp3"}]}), "u").kind, "audio");
-        let a = album(&json!([[2, {}], [3, "https://i/1.jpg", {"extension": "jpg", "desc": "Γάτα"}], [3, "https://i/a.mp3", {"extension": "mp3"}], [3, "https://i/2.webp", {"extension": "webp"}]]), "https://t").unwrap();
+        let a = album(&json!([[2, {}], [3, "https://i/1.jpg", {"extension": "jpg", "desc": "Γάτα"}], [3, "https://i/a.mp3", {"extension": "mp3"}], [3, "https://i/2.webp", {"extension": "webp"}]]), "https://t").unwrap().0;
         assert_eq!((a.count, a.title.as_str(), a.kind.as_str()), (2, "Γάτα", "image"));
-        assert_eq!(album(&json!([[3, "https://i/1.jpg", {"extension": "jpg", "title": "Photos", "caption": "Merry Christmas"}]]), "u").unwrap().title, "Merry Christmas");
+        assert_eq!(album(&json!([[3, "https://i/1.jpg", {"extension": "jpg", "title": "Photos", "caption": "Merry Christmas"}]]), "u").unwrap().0.title, "Merry Christmas");
         assert!(album(&json!([[-1, {"error": "AuthRequired", "message": "login required"}]]), "u").unwrap_err().starts_with("login"));
     }
 }

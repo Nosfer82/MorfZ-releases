@@ -38,7 +38,8 @@ You need Windows 10 or 11 (64-bit).
 ## Good to know
 - Sites may limit or close accounts that download a lot.
 - HEIC can be opened but not written; AVIF does the same job.
-- Sites change often. When one stops working: Settings, Download tools, **Renew**.
+- Sites change often. When one stops working: Settings, Download tools, **Renew**. An update of MorfZ keeps the newer ones.
+- One go takes at most 5000 files, 300 films of a list and 200 photos of an album, and says so when there were more.
 - Google may refuse to let you sign in inside another program. Then "From a file…" takes a `cookies.txt` saved from your browser.
 - AMD cards have not been tried on a real one yet.
 - Quality levels were set with VMAF on one real film; other films may come out a little different.
@@ -65,4 +66,4 @@ Rust, Tauri 2 and FFmpeg. GPL 3.
 | Window tests | `cargo build --profile quick`, then `node tools/window_test.mjs [folder for pictures]`; `REAL=1` also uses the mouse and the real sites |
 | Installer, portable, zip | `sh tools/pack.sh`, then `node tools/setup_test.mjs` |
 
-`formats.rs` how each format is made, `ui/formats.js` what is said about it, `check.rs` the PC check, `jobs.rs` the queue, `media.rs` what is in a file, `pictures.rs` ImageMagick, `links.rs` yt-dlp and gallery-dl, `accounts.rs` signing in, `engines.rs` starting them all.
+`formats.rs` how each format is made, `ui/formats.js` what is said about it, `check.rs` the PC check, `jobs.rs` the queue, `halves.rs` clearing away after a crash, `media.rs` what is in a file, `pictures.rs` ImageMagick, `links.rs` yt-dlp and gallery-dl, `accounts.rs` signing in, `engines.rs` starting them all.

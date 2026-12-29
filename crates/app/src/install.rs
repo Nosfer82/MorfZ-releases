@@ -1,6 +1,6 @@
 //! Putting MorfZ on a PC and taking it off again, for one user and without administrator rights. Method from Kouti and TorrentZ.
 //! Its engines are one folder that is MorfZ's own: renewed and removed as a whole. Settings go only when the person says so.
-use crate::settings;
+use crate::{engines, halves, settings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{ffi::{OsStr, OsString}, fs, io, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, process::Command, ptr::null, sync::atomic::{AtomicBool, Ordering}, time::Duration};
@@ -116,7 +116,7 @@ fn suitable(dir: &Path) -> Result<(), &'static str> {
     }
 }
 /// Unpacks them beside the old ones; nothing is replaced yet.
-fn engines(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
+fn unpack(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
     let to = dir.join("engines.new");
     let _ = fs::remove_dir_all(&to);
     let r = (|| {
@@ -132,13 +132,31 @@ fn engines(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
     })();
     r.map(|()| to.clone()).map_err(|e| { let _ = fs::remove_dir_all(&to); let _ = fs::remove_dir(dir); format!("disk: {e}") })
 }
+/// The user may have renewed the download tools since; the newer of the two stays, each for itself.
+/// If one cannot say its version, or cannot be copied, the packed one is taken.
+fn keep_newer(old: &Path, new: &Path, version: impl Fn(&Path, &str) -> Option<Vec<u64>>) {
+    for (tool, at) in [("yt-dlp", "yt-dlp"), ("gallery-dl", "gallery-dl.exe")] {
+        if !old.join(at).exists() || version(old, tool).zip(version(new, tool)).is_none_or(|(a, b)| a <= b) { continue }
+        let part = new.join(format!("{tool}.kept"));
+        if copy_all(&old.join(at), &part).and_then(|()| swap(&part, &new.join(at))).is_err() { clear(&part); }
+    }
+}
+fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_dir() { return fs::copy(from, to).map(drop) }
+    fs::create_dir_all(to)?;
+    fs::read_dir(from)?.try_for_each(|e| { let e = e?; copy_all(&e.path(), &to.join(e.file_name())) })
+}
+/// A file or a folder.
+fn clear(p: &Path) { let _ = fs::remove_dir_all(p); let _ = fs::remove_file(p); }
 fn swap(new: &Path, at: &Path) -> io::Result<()> {
     let old = at.with_extension("old");
-    let _ = fs::remove_dir_all(&old);
+    clear(&old);
     let had = at.exists();
-    if had { fs::rename(at, &old).inspect_err(|_| drop(fs::remove_dir_all(new)))?; }
+    // The tools in it were just asked for their version, and a virus scanner may still look at them.
+    for _ in 0..20 { if !had || fs::rename(at, &old).is_ok() { break } std::thread::sleep(Duration::from_millis(100)); }
+    if had && at.exists() { fs::rename(at, &old).inspect_err(|_| clear(new))?; }
     fs::rename(new, at).inspect_err(|_| if had { drop(fs::rename(&old, at)) })?;
-    let _ = fs::remove_dir_all(old);
+    clear(&old);
     Ok(())
 }
 fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
@@ -248,7 +266,8 @@ fn setup_install(choice: Choice) -> Result<PathBuf, String> {
     let r = Reg::real();
     let before = r.installed();
     for d in before.iter().chain([&dir]) { at_rest(d, false)?; }
-    let fresh = engines(&exe_folder().join(PACK), &dir)?;
+    let fresh = unpack(&exe_folder().join(PACK), &dir)?;
+    keep_newer(&before.as_ref().unwrap_or(&dir).join(FOLDERS[0]), &fresh, engines::version);
     copy_files(&exe_folder(), &dir).map_err(text)?;
     swap(&fresh, &dir.join(FOLDERS[0])).map_err(text)?;
     r.listed(&dir).map_err(text)?;
@@ -266,12 +285,13 @@ fn setup_remove(keep: bool) -> Result<(), String> {
     at_rest(&dir, true)?;
     r.forget();
     links().iter().for_each(|l| drop(fs::remove_file(l)));
+    halves::tidy(&settings::home());
     if !keep {
         // Only what MorfZ itself wrote, by name.
         let home = settings::home();
         for f in ["settings.json", "check.json"] { let _ = fs::remove_file(home.join(f)); }
         // The sign-ins, and what the download tools remember.
-        for d in ["accounts", "cache"] { let _ = fs::remove_dir_all(home.join(d)); }
+        for d in ["accounts", "cache", "halves"] { let _ = fs::remove_dir_all(home.join(d)); }
         let _ = fs::remove_dir(home);
         if !testing() { let _ = fs::remove_dir_all(PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("app.morfz").join("EBWebView")); }
     }
@@ -350,18 +370,46 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (zip, dir) = (t.path().join(PACK), t.path().join("M"));
         fs::write(&zip, "no zip").unwrap();
-        assert!(engines(&zip, &dir).is_err() && !dir.exists(), "nothing half done");
+        assert!(unpack(&zip, &dir).is_err() && !dir.exists(), "nothing half done");
         for n in ["1", "2"] {
             use std::io::Write;
             let mut z = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
             for f in ["ffmpeg.exe".to_string(), format!("yt-dlp/{n}.dll")] { z.start_file(f, zip::write::SimpleFileOptions::default()).unwrap(); z.write_all(n.as_bytes()).unwrap(); }
             z.finish().unwrap();
-            swap(&engines(&zip, &dir).unwrap(), &dir.join("engines")).unwrap();
+            swap(&unpack(&zip, &dir).unwrap(), &dir.join("engines")).unwrap();
             assert_eq!(fs::read_to_string(dir.join("engines/ffmpeg.exe")).unwrap(), n);
         }
         assert!(!dir.join("engines/yt-dlp/1.dll").exists() && fs::read_dir(&dir).unwrap().count() == 1);
         remove_files(&dir);
         assert!(!dir.exists());
+    }
+    #[test]
+    fn a_renewed_tool_stays() {
+        // Each tool says its version in a file: what was there, what is packed, what must stay.
+        for (a, b, stays) in [("2", "1", "2"), ("1", "2", "2"), ("1", "1", "1"), ("?", "1", "1"), ("2", "?", "?"), ("", "1", "1")] {
+            let t = tempfile::tempdir().unwrap();
+            let (old, new) = (t.path().join("engines"), t.path().join("engines.new"));
+            for (d, v) in [(&old, a), (&new, b)] {
+                fs::create_dir_all(d.join("yt-dlp/_internal")).unwrap();
+                if v.is_empty() { fs::remove_dir_all(d).unwrap(); continue }
+                for f in ["yt-dlp/yt-dlp.exe".to_string(), format!("yt-dlp/_internal/{v}.dll").replace('?', "x"), "gallery-dl.exe".into()] { fs::write(d.join(f), v).unwrap(); }
+                fs::write(d.join("ffmpeg.exe"), if d == &old { "old" } else { "new" }).unwrap();
+            }
+            let read = |d: &Path, f: &str| fs::read_to_string(d.join(f)).unwrap_or_default();
+            keep_newer(&old, &new, |d, n| read(d, if n == "yt-dlp" { "yt-dlp/yt-dlp.exe" } else { "gallery-dl.exe" }).parse().ok().map(|v| vec![v]));
+            assert_eq!([read(&new, "yt-dlp/yt-dlp.exe"), read(&new, "gallery-dl.exe"), read(&new, "ffmpeg.exe")], [stays, stays, "new"], "{a} and {b}");
+            assert_eq!(fs::read_dir(new.join("yt-dlp/_internal")).unwrap().count(), 1, "the folder is of one version");
+            assert_eq!(fs::read_dir(&new).unwrap().count(), 3, "nothing half stays");
+            assert_eq!(read(&old, "gallery-dl.exe"), a, "the old ones are there until the swap");
+        }
+    }
+    #[test]
+    fn only_one_tool_was_renewed() {
+        let t = tempfile::tempdir().unwrap();
+        let (old, new) = (t.path().join("a"), t.path().join("b"));
+        for (d, v) in [(&old, "old"), (&new, "new")] { fs::create_dir_all(d.join("yt-dlp")).unwrap(); for f in ["yt-dlp/yt-dlp.exe", "gallery-dl.exe"] { fs::write(d.join(f), v).unwrap(); } }
+        keep_newer(&old, &new, |d, n| Some(vec![(d == old && n == "gallery-dl") as u64]));
+        assert_eq!(["yt-dlp/yt-dlp.exe", "gallery-dl.exe"].map(|f| fs::read_to_string(new.join(f)).unwrap()), ["new", "old"]);
     }
     #[test]
     fn the_program_goes_after_it_ends() {

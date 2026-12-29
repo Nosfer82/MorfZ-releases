@@ -1,5 +1,5 @@
 //! The programs that do the work. They run on their own, so a broken file can end one of them but never MorfZ.
-use std::{ffi::OsStr, io::Read, os::windows::{io::AsRawHandle, process::CommandExt}, path::PathBuf, process::{Child, Command, Stdio}, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::{Duration, Instant}};
+use std::{ffi::OsStr, io::Read, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::{JobObjects::*, Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, PROCESS_SUSPEND_RESUME}}};
 
 #[link(name = "ntdll")]
@@ -12,11 +12,17 @@ pub fn dir() -> PathBuf {
     std::env::var_os("MORFZ_ENGINES").map(PathBuf::from).unwrap_or_else(|| std::env::current_exe().unwrap_or_default().with_file_name("engines"))
 }
 pub fn file(name: &str) -> PathBuf {
-    if name == "yt-dlp" { dir().join("yt-dlp").join("yt-dlp.exe") } else { dir().join(format!("{name}.exe")) }
+    lies(&dir(), name)
+}
+fn lies(dir: &Path, name: &str) -> PathBuf {
+    if name == "yt-dlp" { dir.join("yt-dlp").join("yt-dlp.exe") } else { dir.join(format!("{name}.exe")) }
 }
 /// Below the user's own work, and without a black window.
 pub fn command(name: &str) -> Command {
-    let mut c = Command::new(file(name));
+    program(&file(name))
+}
+fn program(at: &Path) -> Command {
+    let mut c = Command::new(at);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8").env("MAGICK_CONFIGURE_PATH", dir());
     c
 }
@@ -86,6 +92,18 @@ pub fn talk(c: &mut Command, most: Duration, stop: &AtomicBool) -> Option<(bool,
         }
     }
 }
+/// How a download tool is told not to mind settings that lie elsewhere on the PC.
+pub fn alone(name: &str) -> &'static str {
+    if name == "yt-dlp" { "--ignore-config" } else { "--config-ignore" }
+}
+/// Which version of a download tool lies in a folder of engines. Nothing when it cannot say so in plain numbers.
+pub fn version(dir: &Path, name: &str) -> Option<Vec<u64>> {
+    let (_, out, _) = talk(program(&lies(dir, name)).args([alone(name), "--version"]), Duration::from_secs(30), &AtomicBool::new(false)).filter(|r| r.0)?;
+    numbers(&String::from_utf8_lossy(&out))
+}
+fn numbers(s: &str) -> Option<Vec<u64>> {
+    s.trim().split('.').map(|n| n.parse().ok()).collect::<Option<Vec<_>>>().filter(|l| l.len() > 1)
+}
 pub fn ask<S: AsRef<OsStr>>(name: &str, args: &[S], most: Duration) -> Option<Vec<u8>> {
     talk(command(name).args(args), most, &AtomicBool::new(false)).filter(|r| r.0).map(|r| r.1)
 }
@@ -93,6 +111,13 @@ pub fn ask<S: AsRef<OsStr>>(name: &str, args: &[S], most: Duration) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn versions_in_numbers() {
+        assert_eq!([numbers("2026.12.12\r\n"), numbers("1.32.23"), numbers("2026.12.12.232805")], [Some(vec![2026, 12, 12]), Some(vec![1, 32, 23]), Some(vec![2026, 12, 12, 232805])]);
+        assert!(["", "1.33.0-dev", "usage: x", "7", "1..2"].iter().all(|s| numbers(s).is_none()));
+        let d = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines"));
+        assert!(["yt-dlp", "gallery-dl"].iter().all(|n| version(d, n).is_some()) && version(d, "nobody").is_none());
+    }
     #[test]
     fn children_of_children_end_too() {
         let mut c = Command::new("cmd");

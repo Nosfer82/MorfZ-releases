@@ -4,6 +4,7 @@ mod accounts;
 mod check;
 mod engines;
 mod formats;
+mod halves;
 mod install;
 mod jobs;
 mod links;
@@ -74,11 +75,18 @@ fn files(l: &[PathBuf], most: usize) -> Vec<PathBuf> {
     }
     out
 }
-/// Looks into the files, a few at a time; the window hears "seen" for each one. Gives how many there are.
+/// At most so many, and whether there were more.
+fn taken(l: &[PathBuf], most: usize) -> (Vec<PathBuf>, bool) {
+    let mut l = files(l, most + 1);
+    let more = l.len() > most;
+    l.truncate(most);
+    (l, more)
+}
+/// Looks into the files, a few at a time; the window hears "seen" for each one. Gives how many are taken, and whether there were more.
 #[tauri::command]
-async fn add(handle: AppHandle, paths: Vec<PathBuf>, first: usize) -> usize {
+async fn add(handle: AppHandle, paths: Vec<PathBuf>, first: usize) -> (usize, bool) {
     let single = paths.iter().all(|p| p.is_file());
-    let l = tauri::async_runtime::spawn_blocking(move || files(&paths, 5000)).await.unwrap_or_default();
+    let (l, more) = tauri::async_runtime::spawn_blocking(move || taken(&paths, 5000)).await.unwrap_or_default();
     let (n, l, next) = (l.len(), Arc::new(l), Arc::new(AtomicUsize::new(0)));
     for _ in 0..6.min(n) {
         let (l, next, h) = (l.clone(), next.clone(), handle.clone());
@@ -90,14 +98,14 @@ async fn add(handle: AppHandle, paths: Vec<PathBuf>, first: usize) -> usize {
             }
         });
     }
-    n
+    (n, more)
 }
 /// What is behind a link; the window hears "found".
 #[tauri::command]
 fn look(handle: AppHandle, id: u64, url: String, account: bool) {
     std::thread::spawn(move || {
         let r = links::look(&handle.state::<Home>().0, &url, account, &GONE);
-        let _ = handle.emit("found", match r { Ok(l) => json!({"id": id, "list": l}), Err(e) => json!({"id": id, "error": e}) });
+        let _ = handle.emit("found", match r { Ok((l, more)) => json!({"id": id, "list": l, "more": more}), Err(e) => json!({"id": id, "error": e}) });
     });
 }
 /// Opens the site's own sign-in page in a window of its own, which forgets everything when it closes. The window hears "account".
@@ -232,6 +240,8 @@ fn main() {
     }
     let own = std::env::var_os("MORFZ_DATA").is_some() || home.ends_with("data");
     let web = home.join("web");
+    let old = home.clone();
+    std::thread::spawn(move || halves::tidy(&old));
     tauri::Builder::default()
         .manage(Home(home))
         .manage(jobs::Queue::default())
@@ -272,5 +282,10 @@ mod tests {
         let l = files(&[d.path().join("a.png"), d.path().join("β")], 10);
         assert_eq!(l.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["a.png", "2.mp3", "1.mkv"]);
         assert_eq!(files(&[d.path().to_path_buf()], 2).len(), 2);
+        std::fs::create_dir(d.path().join("ω")).unwrap();
+        for (most, n, more) in [(2, 2, true), (3, 3, false), (4, 3, false)] {
+            let (l, m) = taken(&[d.path().to_path_buf()], most);
+            assert_eq!((l.len(), m), (n, more), "at most {most}");
+        }
     }
 }

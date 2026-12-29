@@ -1,5 +1,5 @@
 //! The queue. Each file has its own engine; the old file is only read, and a new one gets its name when it is whole.
-use crate::{engines::{self, Group}, formats::{self, Device, Wish}, links, media, pictures};
+use crate::{engines::{self, Group}, formats::{self, Device, Wish}, halves::{self, MARK}, links, media, pictures};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::Duration};
@@ -158,7 +158,7 @@ pub fn downloads() -> Option<PathBuf> {
     }
 }
 /// Gone with all that is in it when the work ends, however it ends.
-struct Nest(PathBuf);
+struct Nest(PathBuf, #[allow(dead_code)] Option<halves::Note>);
 impl Drop for Nest {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -169,9 +169,11 @@ pub fn run(home: &Path, j: &Job, live: &Live, tell: impl Fn(f64, f64, bool), ins
     let dir = j.folder.clone().or_else(|| if j.link.is_some() { downloads() } else { j.path.parent().map(Path::to_path_buf) }).ok_or("write|")?;
     fs::create_dir_all(&dir).map_err(|_| "write|")?;
     let Some(l) = &j.link else {
-        return convert(j, &j.path, &j.path.file_stem().unwrap_or_default().to_string_lossy(), &dir, j.wish, live, &|a, b| tell(a, b, false), &instead);
+        return convert(home, j, &j.path, &j.path.file_stem().unwrap_or_default().to_string_lossy(), &dir, j.wish, live, &|a, b| tell(a, b, false), &instead);
     };
-    let nest = Nest(dir.join(format!("{}-{}.morfz", std::process::id(), j.id)));
+    let at = dir.join(format!("{}-{}.morfz", *MARK, j.id));
+    let note = halves::note(home, &at);
+    let nest = Nest(at, note);
     fs::create_dir_all(&nest.0).map_err(|_| "write|")?;
     let get = || links::fetch(home, &l.url, l.account, l.image, &j.format, j.wish.height, l.count, &nest.0, live, &|a, b| tell(a, b, true));
     // Sites refuse now and then for no reason; the second try, a little later, usually goes well.
@@ -193,7 +195,7 @@ pub fn run(home: &Path, j: &Job, live: &Live, tell: impl Fn(f64, f64, bool), ins
     let (mut first, mut bytes, mut bad) = (None, 0, None);
     for (i, f) in files.iter().enumerate() {
         let stem = if n > 1 { format!("{stem} {:02}", i + 1) } else { stem.clone() };
-        match convert(j, f, &stem, &dir, Wish { same: true, ..j.wish }, live, &|a, b| tell((i as f64 + a) / n as f64, b, false), &instead) {
+        match convert(home, j, f, &stem, &dir, Wish { same: true, ..j.wish }, live, &|a, b| tell((i as f64 + a) / n as f64, b, false), &instead) {
             Ok((p, b)) => { first = first.or(Some(p)); bytes += b; }
             Err(e) if e.starts_with("stopped") => return Err(e),
             // Between photos there may be a short film; it is kept as it came.
@@ -208,10 +210,11 @@ fn settle_copy(f: &Path, dir: &Path, stem: &str) -> Result<(PathBuf, u64), Strin
     settle(f, dir, stem, &ext).map(|p| (p, n))
 }
 #[allow(clippy::too_many_arguments)]
-fn convert(j: &Job, from: &Path, stem: &str, dir: &Path, wish: Wish, live: &Live, tell: &impl Fn(f64, f64), instead: &impl Fn(&str)) -> Result<(PathBuf, u64), String> {
+fn convert(home: &Path, j: &Job, from: &Path, stem: &str, dir: &Path, wish: Wish, live: &Live, tell: &impl Fn(f64, f64), instead: &impl Fn(&str)) -> Result<(PathBuf, u64), String> {
     let m = media::read(from).map_err(|e| format!("{e}|"))?;
     let (ext, mux) = formats::container(&j.format, &m).ok_or("failed|")?;
-    let part = dir.join(format!("{}-{}-{}.morfz", std::process::id(), j.id, stem.chars().take(40).collect::<String>()));
+    let part = dir.join(format!("{}-{}-{}.morfz", *MARK, j.id, stem.chars().take(40).collect::<String>()));
+    let _note = halves::note(home, &part);
     let drop_part = |e: String| { let _ = fs::remove_file(&part); e };
     if formats::row(&j.format).is_some_and(|r| r.1 == "image") {
         if m.kind != "image" {
@@ -314,7 +317,7 @@ mod tests {
         if std::env::var_os("MORFZ_ENGINES").is_none() {
             unsafe { std::env::set_var("MORFZ_ENGINES", concat!(env!("CARGO_MANIFEST_DIR"), "/../../engines")) };
         }
-        run(to, &Job { id: 1, path: p.into(), format: f.into(), device: d, wish: Wish { quality: 0, height: 360, slow: false, side: 100, same: false }, folder: Some(to.into()), link: None }, &Live::default(), |_, _, _| (), |_| ())
+        run(&to.join("home"), &Job { id: 1, path: p.into(), format: f.into(), device: d, wish: Wish { quality: 0, height: 360, slow: false, side: 100, same: false }, folder: Some(to.into()), link: None }, &Live::default(), |_, _, _| (), |_| ())
     }
     #[test]
     fn every_format_can_be_made_and_read_again() {
@@ -406,8 +409,10 @@ mod tests {
         let l = Live::default();
         l.stop.store(true, Relaxed);
         let j = Job { id: 1, path: format!("{M}h264_ac3.mkv").into(), format: "mkv_vvc".into(), device: Device::Cpu, wish: Wish { quality: 2, height: 0, slow: false, side: 0, same: false }, folder: Some(d.path().into()), link: None };
-        assert!(run(d.path(), &j, &l, |_, _, _| (), |_| ()).unwrap_err().starts_with("stopped"));
+        let home = tempfile::tempdir().unwrap();
+        assert!(run(home.path(), &j, &l, |_, _, _| (), |_| ()).unwrap_err().starts_with("stopped"));
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(home.path().join("halves")).unwrap().count(), 0, "written down, and taken back");
     }
     #[test]
     fn troubles_in_words() {
