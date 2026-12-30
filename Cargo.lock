@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "morfz"
-version = "0.4.0"
+version = "0.5.2"
 dependencies = [
  "rfd",
  "serde",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "morfz-setup"
-version = "0.4.0"
+version = "0.5.2"
 dependencies = [
  "tauri-winres",
  "tempfile",

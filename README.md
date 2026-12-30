@@ -27,9 +27,13 @@ You need Windows 10 or 11 (64-bit).
 - **18 formats for video, 12 for sound, 16 for pictures,** each with what speaks for and against it. New ones such as H.266 and APV are marked.
 - **Reads** whatever FFmpeg and ImageMagick read: more than 350 kinds of films and sounds, HEIC, SVG, Photoshop files and the RAW files of cameras. Not films with copy protection (DRM).
 - **Options** for all files or for a single one: cut out a piece by time or chapter, crop (also black bars by itself), rotate, flip, borders, filters against noise and interlacing, frame rate, HDR to SDR. Choose the sound tracks and set their loudness; choose, add or burn in subtitles, also old Greek ones that are not UTF-8.
+- **Subtitles for a whole series:** mark all the subtitle files together and each goes to the video with the same name. The list shows on every video whether it will have one, before you start. Subtitles that a video has itself can stay beside yours or be left out with one tick.
+- **One language for a whole series:** films with several sounds can keep only one, by its language, for all of them at once. A film without that language keeps all its sounds, and you see which before you start.
 - **Links:** paste one or many from YouTube, Facebook, TikTok and the other sites that yt-dlp and gallery-dl know, also playlists. What already comes in the wanted format is not made again.
 - **Your own account** for what only you can see: you sign in on the site's own page in a window of its own. MorfZ never sees the password, keeps only that site's cookies, locked to your Windows account, and uses them only where you press "With my account".
 - **Checks your PC:** tries NVIDIA, Intel, AMD and the processor for real, suggests who does what, and you can change it.
+- **Help inside:** press F1 for a guide in Greek and English. The same guide is `Manual.html` beside the program.
+- **For AI agents:** `MorfZ.exe --mcp` is an MCP server: agents such as Claude can look at files and links, convert, download and stop, with nothing else to install and no open port. They cannot change or delete your files, and cannot use your sign-ins. In an agent's settings: `{"mcpServers": {"morfz": {"command": "C:\\path\\MorfZ.exe", "args": ["--mcp"]}}}`; the text with your own path is in Help.
 - **Several files at once,** pause, stop, and a card that fails hands over to the processor.
 - **Your files are only read.** Nothing is ever written over, and an unfinished file never gets a name.
 - **HDR** stays where the format knows it, and is brought down properly where not. Subtitles, chapters and covers go along.
@@ -65,6 +69,7 @@ Rust, Tauri 2 and FFmpeg. GPL 3.
 | Licences | `python tools/licences.py` after a change of the crates; `docs/PARTS.txt` is its first part |
 | Unit tests | `cargo test` with `MORFZ_ENGINES` set to that folder (samples in `E:\study\samples`) |
 | Window tests | `cargo build --profile quick`, then `node tools/window_test.mjs [folder for pictures]`; `REAL=1` also uses the mouse and the real sites |
+| Agent tests | `node tools/mcp_test.mjs [MorfZ.exe]`; `REAL=1` also asks YouTube |
 | Installer, portable, zip | `sh tools/pack.sh`, then `node tools/setup_test.mjs` |
 
-`formats.rs` how each format is made, `ui/formats.js` what is said about it, `check.rs` the PC check, `jobs.rs` the queue, `halves.rs` clearing away after a crash, `media.rs` what is in a file, `pictures.rs` ImageMagick, `links.rs` yt-dlp and gallery-dl, `accounts.rs` signing in, `engines.rs` starting them all.
+`formats.rs` how each format is made, `ui/formats.js` what is said about it, `check.rs` the PC check, `jobs.rs` the queue, `halves.rs` clearing away after a crash, `media.rs` what is in a file, `pictures.rs` ImageMagick, `links.rs` yt-dlp and gallery-dl, `accounts.rs` signing in, `engines.rs` starting them all, `agent.rs` the tools for agents, `mcp.rs` the protocol (the same in every app), `ui/help-text.js` the guide.

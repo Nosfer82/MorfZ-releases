@@ -3,7 +3,10 @@ import { t, speak, pick } from './words.js';
 import { line, win as winIcon } from './icons.js';
 import { FORMATS } from './formats.js';
 import { look as newer } from './update.js';
-import { countOpts, openOptions } from './options.js';
+import { countOpts, langName, normalizeOpts, openOptions } from './options.js';
+import { langOf, soundPlan } from './sounds.js';
+import { subPlan, withSub } from './subs.js';
+import { openHelp } from './help.js';
 
 const invoke = (n, a) => window.__TAURI__.core.invoke(n, a), on = (n, f) => window.__TAURI__.event.listen(n, e => f(e.payload)), win = window.__TAURI__.window.getCurrentWindow(), $ = s => document.querySelector(s);
 /** What the user chose. `devices` holds only what differs from the suggestion. */
@@ -14,7 +17,7 @@ const base = p => p.split(/[\\/]/).filter(Boolean).pop() ?? p, nameOf = id => pi
 const persistableOpts = o => {
   if (!o || typeof o !== 'object') return {};
   const copy = { ...o };
-  for (const k of ['start', 'end', 'sub_ext', 'sub_burn', 'audio_tracks', 'sub_tracks', 'sub_default', 'sub_burn_track']) delete copy[k];
+  for (const k of ['start', 'end', 'sub_ext', 'sub_burn', 'sub_only', 'sound_keep', 'audio_tracks', 'sub_tracks', 'sub_default', 'sub_burn_track']) delete copy[k];
   return copy;
 };
 let saving; const save = () => { clearTimeout(saving); saving = setTimeout(saveNow, 250); }, saveNow = () => { clearTimeout(saving); return invoke('save', { value: { ...set, opts: persistableOpts(set.opts) } }).catch(e => console.warn(e)); };
@@ -37,7 +40,7 @@ const shows = (f, k) => k === 'all' || (k === 'links' ? !!f.url : f.media?.kind 
 function side() {
   const n = k => S.list.filter(f => shows(f, k)).length, nav = (id, icon) => h('button', { class: 'nav' + (S.shown === id ? ' on' : ''), title: t(id), onclick: () => { S.shown = id; draw(); } }, line(icon), h('span', {}, t(id)), n(id) ? h('em', {}, n(id)) : null);
   const ready = (id, go) => h('button', { class: 'nav', title: t(id), disabled: S.running, onclick: () => { Object.assign(set, go); S.list.forEach(f => { if (!busy(f)) f.format = go.each?.[f.media?.kind] ?? null; }); delete set.each; S.on = null; S.tab = go.each ? 'audio' : 'video'; save(); draw(); say(t(id) + ': ' + (go.each ? nameOf(set.audio) : `${nameOf(set.video)}, ${set.height ? set.height + 'p' : t('h0')}`)); } }, line(id), h('span', {}, t(id)));
-  $('#side').replaceChildren(h('div', { class: 'scroll' }, h('h2', {}, t('files')), nav('all', 'all'), nav('video', 'video'), nav('audio', 'audio'), nav('image', 'image'), nav('links', 'links'), h('h2', {}, t('ready')), ready('phone', { video: 'mp4_h264', audio: 'm4a', image: 'jpg', quality: 1, height: 1080, side: 0 }), ready('tv', { video: 'mp4_h264', audio: 'mp3', image: 'jpg', quality: 2, height: 0, side: 3840 }), ready('message', { video: 'mp4_h264', audio: 'm4a', image: 'jpg', quality: 0, height: 480, side: 1600 }), ready('sound', { each: { video: set.audio, audio: null } })), h('button', { class: 'nav', title: t('settings'), onclick: settings }, line('gear'), h('span', {}, t('settings'))));
+  $('#side').replaceChildren(h('div', { class: 'scroll' }, h('h2', {}, t('files')), nav('all', 'all'), nav('video', 'video'), nav('audio', 'audio'), nav('image', 'image'), nav('links', 'links'), h('h2', {}, t('ready')), ready('phone', { video: 'mp4_h264', audio: 'm4a', image: 'jpg', quality: 1, height: 1080, side: 0 }), ready('tv', { video: 'mp4_h264', audio: 'mp3', image: 'jpg', quality: 2, height: 0, side: 3840 }), ready('message', { video: 'mp4_h264', audio: 'm4a', image: 'jpg', quality: 0, height: 480, side: 1600 }), ready('sound', { each: { video: set.audio, audio: null } })), h('button', { class: 'nav', title: t('settings'), onclick: settings }, line('gear'), h('span', {}, t('settings'))), h('button', { class: 'nav', id: 'help', title: t('help') + ' (F1)', onclick: help }, line('help'), h('span', {}, t('help'))));
 }
 function bar() {
   const n = S.list.length, done = S.list.filter(f => f.state === 'done').length, open = S.list.some(f => can(f) && !busy(f)), b = (icon, word, go, off) => h('button', { onclick: go, disabled: off, title: t(word) }, line(icon), h('span', { class: 'word' }, t(word)));
@@ -55,9 +58,20 @@ function status(f) {
   if (f.state === 'done') return [h('button', { class: 'good', title: t('show') + ': ' + f.out, onclick: e => { e.stopPropagation(); invoke('show_item', { path: f.out }); } }, `✓ ${size(f.bytes)}`)];
   if (f.error) return [h('button', { onclick: e => { e.stopPropagation(); go([f]); } }, t('again'))]; return [''];
 }
+/** What Start will do about subtitles, seen before it is pressed. */
+function subMark(f) {
+  if (!f.media) return null; const m = subPlan(f.media, target(f), FORMATS[target(f)].kind, optsOf(f)); if (!m) return null; const word = t('mark_' + m.how) + (m.own ? ` ${t('mark_and_own')}` : ''), names = m.names.map(n => n || t('mark_track')).join(', ');
+  return h('button', { class: 'mark ' + m.how, title: `${word}: ${names}`, 'aria-label': `${word}: ${names}`, disabled: busy(f), onclick: e => { e.stopPropagation(); S.on = f.id; S.tab = FORMATS[target(f)].kind; draw(); optionsFor(f, 'sub'); } }, word);
+}
+/** Quieter: sounds of the film that will not be there. */
+function soundMark(f) {
+  const p = f.media && soundPlan(f.media, target(f), FORMATS[target(f)].kind, optsOf(f)); if (!p) return null;
+  const all = f.media.audio_tracks, say = x => langOf(x.lang) ? langName(langOf(x.lang)) : t('snd_no', all.indexOf(x) + 1), word = !p.kept.length ? t('mark_mute') : p.kept.length === 1 ? t('mark_sound', say(p.kept[0])) : t('mark_sounds', p.kept.length, p.all), more = p.kept.map(x => [say(x), x.title].filter(Boolean).join(' ')).join(', ');
+  return h('button', { class: 'mark own sound', title: more ? `${word} (${more})` : word, disabled: busy(f), onclick: e => { e.stopPropagation(); S.on = f.id; S.tab = FORMATS[target(f)].kind; draw(); optionsFor(f, 'aud'); } }, word);
+}
 function row(f) {
   const m = f.media, bad = f.error && failed(f.error), e = h('div', { class: 'it' + (S.on === f.id ? ' on' : ''), tabindex: 0, role: 'button', 'aria-pressed': String(S.on === f.id), 'data-id': f.id, title: f.url ?? f.path },
-    h('div', { class: 'th ' + (m?.kind ?? 'none') + (f.url ? ' link' : '') }, line(m?.kind ?? (f.url ? 'links' : 'all'))), h('div', {}, h('p', {}, f.link?.title ?? (f.url || base(f.path))), h('small', bad ? { class: 'bad', title: bad[1] } : {}, bad ? bad[0] : !m ? '' : about(m, f.link) + (f.account ? ` · ${t('mine')}` : ''))),
+    h('div', { class: 'th ' + (m?.kind ?? 'none') + (f.url ? ' link' : '') }, line(m?.kind ?? (f.url ? 'links' : 'all'))), h('div', {}, h('p', {}, f.link?.title ?? (f.url || base(f.path))), h('div', { class: 'under' }, subMark(f), soundMark(f), h('small', bad ? { class: 'bad', title: bad[1] } : {}, bad ? bad[0] : !m ? '' : about(m, f.link) + (f.account ? ` · ${t('mine')}` : '')))),
     m ? h('span', { class: 'to' + (f.format ? ' own' : '') }, nameOf(target(f))) : h('span'), h('div', { class: 'st' }, status(f)), h('button', { class: 'kill', title: t(busy(f) ? 'stop' : 'remove'), 'aria-label': t(busy(f) ? 'stop' : 'remove'), onclick: x => { x.stopPropagation(); if (busy(f)) stop(f.id); else { S.list = S.list.filter(y => y !== f); if (S.on === f.id) S.on = null; draw(); } } }, line('x')));
   const chosen = () => { if (!m) return; S.on = S.on === f.id ? null : f.id; draw(); }; e.onclick = chosen; e.onkeydown = x => { if (x.target === e && ['Enter', ' '].includes(x.key)) { x.preventDefault(); chosen(); $(`.it[data-id="${f.id}"]`)?.focus(); } if (x.target === e && x.key === 'Delete' && !busy(f)) e.querySelector('.kill').click(); }; return e;
 }
@@ -69,6 +83,15 @@ function list() {
 }
 /** Only what moves, many times a second. */
 function tick(f) { const e = $(`.it[data-id="${f.id}"] .st`); if (e) e.replaceChildren(...status(f)); const l = S.list.filter(busy), all = S.batch ?? []; win.setProgressBar(l.length ? { status: S.held ? 'paused' : 'normal', progress: Math.floor(all.reduce((a, x) => a + (busy(x) ? x.share ?? 0 : 1), 0) / Math.max(1, all.length) * 100) } : { status: 'none' }).catch(() => {}); }
+/** What counts for a file: its own options or the general ones, with the subtitle that it was given. */
+const optsOf = f => withSub(f.opts ?? set.opts ?? {}, f.sub);
+const bare = o => ({ ...normalizeOpts(o), sub_ext: null, sub_burn: false, sub_burn_track: null, sub_only: false });
+/** Only another subtitle does not cut a file off from the general options. */
+function ownOpts(f, next) { if (!f.opts && !next.sub_burn_track && !set.opts?.sub_ext && JSON.stringify(bare(next)) === JSON.stringify(bare(f.sub ? optsOf(f) : set.opts))) { f.sub = next.sub_ext ? { path: next.sub_ext, burn: next.sub_burn, only: next.sub_only } : null; return; } f.sub = null; f.opts = (countOpts(next) || countOpts(set.opts)) ? next : null; }
+/** To each film its own subtitle; what else was set for it stays. */
+function giveSubs(l) { for (const { id, sub } of l) { const x = S.list.find(y => y.id === id); if (!x || busy(x)) continue; x.sub = sub; if (x.opts?.sub_ext) x.opts = { ...x.opts, sub_ext: null, sub_burn: false, sub_only: false }; x.state = null; x.error = null; } }
+/** The options window, for one file or for all; `at` is the tab that it opens with. */
+const optionsFor = (f, at) => openOptions({ file: f ?? null, format: f ? target(f) : set[S.tab], opts: f ? optsOf(f) : (set.opts ?? {}), at, invoke, heard: f ? [] : S.list.filter(x => x.media?.audio_tracks?.length && !busy(x)).map(x => ({ name: x.link?.title ?? base(x.path), tracks: x.media.audio_tracks, own: !!x.opts })), videos: f ? [] : S.list.filter(x => x.media?.kind === 'video' && !busy(x) && FORMATS[target(x)].kind === 'video').map(x => ({ id: x.id, path: x.path || null, name: x.link?.title ?? '', own: x.media.sub_tracks?.length > 0, copy: target(x) === 'copy', sub: x.sub ?? (x.opts?.sub_ext ? { path: x.opts.sub_ext, burn: x.opts.sub_burn, only: x.opts.sub_only } : null) })), onSave: (next, subs) => { if (f) { ownOpts(f, next); if (!busy(f)) { f.state = null; f.error = null; } } else { giveSubs(subs); set.opts = next; S.list.forEach(x => { if (!x.opts && !busy(x)) { x.state = null; x.error = null; } }); save(); } draw(); } });
 const LOST = /mp3|aac|opus|vorbis|wma|ac3|amr/, WHOLE = ['flac', 'alac', 'wav', 'aiff', 'wv'];
 function panel() {
   const f = S.list.find(x => x.id === S.on), kind = S.tab, now = f ? target(f) : set[kind], scroll = $('.fms')?.scrollTop ?? 0, sameTab = $('#det').dataset.tab === kind + S.every;
@@ -76,8 +99,8 @@ function panel() {
   const ids = Object.keys(FORMATS).filter(id => FORMATS[id].kind === kind), some = S.every ? ids : ids.filter(id => FORMATS[id].top || id === now), first = ids[0];
   const card = id => { const x = FORMATS[id]; return h('button', { class: 'fm', 'data-format': id, 'aria-pressed': String(id === now), disabled: f && busy(f), onclick: () => take(id) }, h('b', {}, nameOf(id), x.fresh ? h('em', { class: 'fresh' }, t('fresh')) : id === first ? h('em', {}, t('best')) : null), h('span', {}, pick(x.pro)), h('span', {}, pick(x.con))); };
   const warn = f && WHOLE.includes(now) && LOST.test(f.media.audio), film = FORMATS[now].kind === 'video', photo = FORMATS[now].kind === 'image', free = now === 'copy' || now === 'mkv_ffv1' || WHOLE.includes(now) || photo && !['jpg', 'webp', 'avif', 'jxl', 'jp2', 'pdf'].includes(now);
-  const effOpts = f ? (f.opts ?? set.opts ?? {}) : (set.opts ?? {}), optCount = countOpts(effOpts);
-  const optBtn = (film || kind === 'audio') ? h('button', { class: 'opt-btn' + (optCount ? ' own' : ''), disabled: f && busy(f), onclick: () => openOptions({ file: f ?? null, format: now, opts: effOpts, invoke, onSave: next => { if (f) { f.opts = (countOpts(next) || countOpts(set.opts)) ? next : null; if (!busy(f)) { f.state = null; f.error = null; } } else { set.opts = next; S.list.forEach(x => { if (!x.opts && !busy(x)) { x.state = null; x.error = null; } }); save(); } draw(); } }) }, line('sliders'), h('span', {}, t('options')), optCount ? h('em', {}, String(optCount)) : null) : null;
+  const effOpts = f ? optsOf(f) : (set.opts ?? {}), optCount = countOpts(effOpts);
+  const optBtn = (film || kind === 'audio') ? h('button', { class: 'opt-btn' + (optCount ? ' own' : ''), disabled: f && busy(f), onclick: () => optionsFor(f) }, line('sliders'), h('span', {}, t('options')), optCount ? h('em', {}, String(optCount)) : null) : null;
   $('#det').dataset.tab = kind + S.every; $('#det').replaceChildren(...[h('h2', {}, f ? t('f_one') : t('f_' + kind)), !f || f.media.kind === 'video' ? seg([['video', t('video')], ['audio', t(f ? 'sound' : 'audio')], ...(f ? [] : [['image', t('image')]])], kind, v => { S.tab = v; if (f) take(v === f.media.kind ? set[v] : set.audio); else draw(); }, t('files')) : null,
     f?.format ? h('button', { class: 'btn small', onclick: () => { f.format = null; S.tab = f.media.kind; draw(); } }, t('f_as')) : null, warn ? h('div', { class: 'warnbox', style: 'margin:0' }, t('lossless_no')) : null,
     h('div', { class: 'fms scroll' }, some.map(card), h('button', { class: 'fm more', onclick: () => { S.every = !S.every; draw(); } }, S.every ? t('fewer') : t('every', ids.length))),
@@ -127,7 +150,7 @@ async function go(some) {
   for (const f of l) Object.assign(f, { state: 'waiting', share: 0, speed: 0, error: null, sent: f.opts ? null : { ...set.opts } });
   draw();
   try {
-    await invoke('go', { jobs: l.map(f => ({ id: f.id, path: f.path, format: target(f), device: deviceOf(target(f)), wish: { quality: set.quality, height: set.height, side: set.side, slow: set.rank === 'small', opts: f.opts ?? set.opts ?? {} }, folder: set.folder || null, link: f.url ? { url: f.url, title: f.link.title, image: f.media.kind === 'image', count: Math.max(1, f.link.count), account: f.account } : null })), most: set.together || S.advice?.together || 2 });
+    await invoke('go', { jobs: l.map(f => ({ id: f.id, path: f.path, format: target(f), device: deviceOf(target(f)), wish: { quality: set.quality, height: set.height, side: set.side, slow: set.rank === 'small', opts: optsOf(f) }, folder: set.folder || null, link: f.url ? { url: f.url, title: f.link.title, image: f.media.kind === 'image', count: Math.max(1, f.link.count), account: f.account } : null })), most: set.together || S.advice?.together || 2 });
   } catch (e) {
     for (const f of l) { f.state = null; f.error = 'failed|' + String(e); }
     S.running = S.list.some(busy);
@@ -162,6 +185,7 @@ function settings() {
     return [h('h2', {}, t('settings')), f('language', s('language', [['', t('as_windows')], ['el', 'Ελληνικά'], ['en', 'English']])), f('look', s('theme', [['', t('as_windows')], ['light', t('light')], ['dark', t('dark')]])), f('glass', s('glass', [['tinted', t('tinted')], ['clear', t('clear_glass')], ['solid', t('solid')]])), f('pc', h('button', { class: 'btn', onclick: () => { close(); checkPc(); } }, t('look_pc'))), f('accounts', h('button', { class: 'btn', onclick: () => { close(); accounts(); } }, t('acc_open'))),
       f('tools', h('button', { class: 'btn', id: 'renew', onclick: async e => { const b = e.currentTarget; b.disabled = true; b.textContent = t('renewing'); const r = await invoke('renew').then(v => t('renewed', v), x => failed(x)[0]); if (b.isConnected) { b.disabled = false; b.textContent = t('renew'); } say(r, 7000); } }, t('renew'))), h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'updates', checked: set.updates, onchange: e => { set.updates = e.target.checked; save(); } }), t('u_ask')), h('p', {}, t('about', S.version)), h('div', { class: 'end' }, h('button', { class: 'btn', onclick: () => { close(); newer(keep, true); } }, t('u_look')), h('button', { class: 'btn main', autofocus: true, onclick: () => close() }, t('ok')))]; });
 }
+const help = () => { if (!$('dialog')) openHelp(S.exe); };
 let greek = false;
 function dress() { speak(set.language ? set.language === 'el' : greek); const c = document.documentElement.classList; c.toggle('dark', set.theme ? set.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches); c.toggle('solid', set.glass === 'solid'); c.toggle('clear', set.glass === 'clear'); invoke('set_look', { theme: set.theme, glass: set.glass }).catch(e => console.warn(e)); draw(); }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (!set.theme) dress(); });
@@ -179,8 +203,8 @@ on('tauri://drag-enter', () => { if (!$('.drop')) ($('dialog') ?? document.body)
 on('tauri://drag-drop', e => { $('.drop')?.remove(); if (e.paths?.length) add(e.paths); });
 document.addEventListener('paste', e => { if (!e.target.closest?.('input') && !$('dialog')) { const text = e.clipboardData.getData('text'); if (text && !links(text)) say(t('no_link')); } });
 document.addEventListener('contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); });
-document.addEventListener('keydown', e => { if (e.ctrlKey && e.code === 'KeyO') { e.preventDefault(); if (!$('dialog')) pickFiles(e.shiftKey); } else if (e.ctrlKey && ['KeyR', 'KeyP', 'KeyF', 'KeyJ', 'KeyU'].includes(e.code) || ['F3', 'F5', 'F7'].includes(e.key)) e.preventDefault(); else if (e.key === 'Escape' && S.on && !$('dialog')) { S.on = null; draw(); } });
+document.addEventListener('keydown', e => { if (e.key === 'F1') { e.preventDefault(); help(); } else if (e.ctrlKey && e.code === 'KeyO') { e.preventDefault(); if (!$('dialog')) pickFiles(e.shiftKey); } else if (e.ctrlKey && ['KeyR', 'KeyP', 'KeyF', 'KeyJ', 'KeyU'].includes(e.code) || ['F3', 'F5', 'F7'].includes(e.key)) e.preventDefault(); else if (e.key === 'Escape' && S.on && !$('dialog')) { S.on = null; draw(); } });
 
-const s = await invoke('start'); greek = s.greek; S.version = s.version; for (const k in set) if (typeof s.settings[k] === typeof set[k] && s.settings[k] !== null) set[k] = s.settings[k]; set.opts = persistableOpts(set.opts); for (const [k, d] of [['video', 'mp4_h264'], ['audio', 'mp3'], ['image', 'jpg']]) if (FORMATS[set[k]]?.kind !== k) set[k] = d; S.accounts = s.accounts; S.downloads = s.downloads ?? '';
+const s = await invoke('start'); greek = s.greek; S.version = s.version; S.exe = s.exe; for (const k in set) if (typeof s.settings[k] === typeof set[k] && s.settings[k] !== null) set[k] = s.settings[k]; set.opts = persistableOpts(set.opts); for (const [k, d] of [['video', 'mp4_h264'], ['audio', 'mp3'], ['image', 'jpg']]) if (FORMATS[set[k]]?.kind !== k) set[k] = d; S.accounts = s.accounts; S.downloads = s.downloads ?? '';
 S.codecs = Object.fromEntries(s.formats.map(f => [f.id, f.codec])); if (s.check.speeds) { S.check = s.check; S.advice = await invoke('advice', { check: s.check }); }
 Object.assign(window, { __M: { S, set, add, go, links, checkPc, FORMATS } }); dress(); requestAnimationFrame(() => setTimeout(async () => { await win.show(); await win.setFocus(); if (!s.engine) say(t('no_engine'), 1e8); else if (!set.asked) checkPc('ask'); if (s.files.length) add(s.files); setTimeout(() => newer(keep), 6000); }, 30));

@@ -1,5 +1,5 @@
 //! How each format is made. What speaks for and against it is told in `ui/formats.js`, under the same names.
-use crate::{engines, media::Media};
+use crate::{engines, media::{AudioTrack, Media}};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::Duration};
 
@@ -87,20 +87,32 @@ pub struct Options {
     pub audio_gain_db: f64,
     pub audio_drc: bool,
     pub audio_loudnorm: bool,
+    /// Without a list of its own: only one sound stays, "lang:en" or "pos:2"; a film that has none like it keeps all.
+    pub sound_keep: String,
     pub no_subs: bool,
     pub sub_tracks: Option<Vec<u32>>,
     pub sub_default: Option<u32>,
     pub sub_ext: Option<String>,
     pub sub_burn: bool,
     pub sub_burn_track: Option<u32>,
+    /// With a subtitle from outside, those in the film are left out.
+    pub sub_only: bool,
 }
 impl Options {
     /// Which sounds are taken, at most so many, and what is done to each. Without a list of its own a file takes all of them alike.
     fn sounds(&self, m: &Media, cap: usize) -> Vec<AudioTrackOpt> {
+        let one = keep_one(&m.audio_tracks, &self.sound_keep);
         match &self.audio_tracks {
             Some(l) => l.iter().filter(|t| m.sounds.contains(&t.index)).take(cap).cloned().collect(),
-            None => m.sounds.iter().take(cap).map(|&index| AudioTrackOpt { index, passthrough: self.audio_passthrough, mixdown: self.audio_mixdown.clone(), gain_db: self.audio_gain_db, drc: self.audio_drc, loudnorm: self.audio_loudnorm }).collect(),
+            None => m.sounds.iter().filter(|i| one.is_none_or(|o| o == **i)).take(cap).map(|&index| AudioTrackOpt { index, passthrough: self.audio_passthrough, mixdown: self.audio_mixdown.clone(), gain_db: self.audio_gain_db, drc: self.audio_drc, loudnorm: self.audio_loudnorm }).collect(),
         }
+    }
+    fn outside(&self) -> Option<&str> {
+        self.sub_ext.as_deref().filter(|x| !x.is_empty())
+    }
+    /// Does this subtitle of the film itself go along?
+    fn keeps(&self, index: u32) -> bool {
+        !self.no_subs && !(self.sub_only && self.outside().is_some()) && self.sub_tracks.as_ref().is_none_or(|l| l.contains(&index))
     }
     pub fn has_video_fx(&self) -> bool {
         self.crop_mode == "auto"
@@ -199,6 +211,30 @@ pub fn picture(codec: &str, d: Device, q: usize, deep: bool, slow: bool) -> Vec<
         _ => s(&["-c:v", "copy"]),
     }
 }
+/// One of the word lists of `ui/sounds.js`, so that the window and this say the same.
+fn words_of(name: &str) -> &'static str {
+    include_str!("../ui/sounds.js").split_once(&format!("export const {name} = `")).and_then(|x| x.1.split_once('`')).map_or("", |x| x.0)
+}
+/// "en" out of eng, en-US or English; nothing when it is not told.
+pub fn lang_of(s: &str) -> String {
+    let x = s.trim().to_lowercase();
+    let x = x.split(['-', '_']).next().unwrap_or("");
+    if ["", "und", "mis", "mul", "zxx", "qaa"].contains(&x) {
+        return String::new();
+    }
+    words_of("LANGS").lines().find(|l| l.split_whitespace().any(|w| w == x)).and_then(|l| l.split_whitespace().next()).unwrap_or(x).into()
+}
+/// The sound that stays, by the rules of `keepOne` in `ui/sounds.js`: of several in one language the film itself and not a commentary, first the one that is marked as usual.
+pub fn keep_one(l: &[AudioTrack], keep: &str) -> Option<u32> {
+    if let Some(n) = keep.strip_prefix("pos:") {
+        return l.get(n.parse::<usize>().ok()?.checked_sub(1)?).map(|t| t.index);
+    }
+    let want = keep.strip_prefix("lang:")?;
+    let same: Vec<_> = l.iter().filter(|t| lang_of(&t.lang) == want).collect();
+    let film: Vec<_> = same.iter().copied().filter(|t| { let x = t.title.to_lowercase(); !words_of("ASIDE").split(' ').any(|w| x.contains(w)) }).collect();
+    let from = if film.is_empty() { same } else { film };
+    from.iter().find(|t| t.default).or(from.first()).map(|t| t.index)
+}
 /// Containers that take these codecs as they are: the picture, and every sound that goes along and is not made anew anyway.
 fn fits_mp4(m: &Media, o: &Options) -> bool {
     let sounds = || o.sounds(m, 32).into_iter().filter(|t| !t.changes()).all(|t| can_copy_audio("mp4", sound_of(m, t.index).0, "copy"));
@@ -211,7 +247,7 @@ fn sound_of(m: &Media, index: u32) -> (&str, u32, u32) {
 /// The ending of the new file, and the engine's name for its container.
 pub fn container(id: &str, m: &Media, o: &Options) -> Option<(&'static str, &'static str)> {
     let r = row(id)?;
-    Some(if id == "copy" { if fits_mp4(m, o) && m.drawn.is_empty() { ("mp4", "mp4") } else { ("mkv", "matroska") } } else { (r.2, r.3) })
+    Some(if id == "copy" { if fits_mp4(m, o) && !m.drawn.iter().any(|i| o.keeps(*i)) { ("mp4", "mp4") } else { ("mkv", "matroska") } } else { (r.2, r.3) })
 }
 /// Escape a file path for FFmpeg's `subtitles` filter on Windows.
 pub fn escape_sub_path(p: &str) -> String {
@@ -621,13 +657,17 @@ pub fn recipe_plan(id: &str, from: Option<&Path>, m: &Media, d: Device, w: Wish)
         if list.is_empty() {
             a.push("-an".into());
         } else {
+            // When the usual one was left out, the first that stays is the usual one.
+            let usual = list.len() == m.sounds.len() || m.audio_tracks.iter().any(|t| t.default && list.iter().any(|x| x.index == t.index));
             map_audio_list(&mut a, list, base_tone);
+            if !usual {
+                a.extend(s(&["-disposition:a:0", "+default"]));
+            }
         }
     }
     if !opts.no_subs && ["matroska", "mp4", "mov", "webm"].contains(&mux) {
-        let allowed = opts.sub_tracks.as_deref();
         let burned_idx = if doing_burn && opts.sub_ext.is_none() { opts.sub_burn_track } else { None };
-        let keep = |idx: u32| allowed.is_none_or(|l| l.contains(&idx)) && burned_idx != Some(idx);
+        let keep = |idx: u32| opts.keeps(idx) && burned_idx != Some(idx);
         let texts: Vec<_> = m.texts.iter().filter(|t| keep(t.0)).collect();
         let drawn: Vec<u32> = if mux == "matroska" { m.drawn.iter().copied().filter(|&i| keep(i)).collect() } else { vec![] };
         let mut out_subs: Vec<Option<u32>> = vec![];
@@ -669,7 +709,12 @@ pub fn recipe_plan(id: &str, from: Option<&Path>, m: &Media, d: Device, w: Wish)
         }
         if let Some(def_idx) = opts.sub_default {
             for (n, orig) in out_subs.iter().enumerate() {
-                a.extend(s(&[&format!("-disposition:s:{n}"), if *orig == Some(def_idx) { "default" } else { "0" }]));
+                a.extend(s(&[&format!("-disposition:s:{n}"), if *orig == Some(def_idx) { "+default" } else { "-default" }]));
+            }
+        } else if opts.outside().is_some() {
+            // The one that the user brought is shown first; those of the film stay to be chosen. "Forced" stays as it was.
+            for (n, orig) in out_subs.iter().enumerate() {
+                a.extend(s(&[&format!("-disposition:s:{n}"), if orig.is_none() { "default" } else { "-default" }]));
             }
         }
     }
@@ -699,7 +744,7 @@ mod tests {
     }
     #[test]
     fn options_build_expected_ffmpeg_args() {
-        use crate::media::{AudioTrack, SubTrack};
+        use crate::media::SubTrack;
         let m = Media {
             kind: "video".into(),
             duration: 60.0,
@@ -780,7 +825,7 @@ mod tests {
             "-c:a:1 copy",
             "-map 0:4",
             "-map 1:0",
-            "-disposition:s:0 default",
+            "-disposition:s:0 +default",
             "-map_metadata -1",
         ] {
             assert!(out.contains(needle), "missing `{needle}` in: {out}");
@@ -808,7 +853,7 @@ mod tests {
     }
     #[test]
     fn regressions_in_formats() {
-        use crate::media::{AudioTrack, SubTrack};
+        use crate::media::SubTrack;
         // Bug #2: decimal crop/pad values deserialize cleanly.
         let o: Options = serde_json::from_str(r#"{"crop_top":10.5,"crop_bottom":-3.2,"pad_left":4.4}"#).unwrap();
         assert_eq!((o.crop_top, o.crop_bottom, o.pad_left), (11, 0, 4));

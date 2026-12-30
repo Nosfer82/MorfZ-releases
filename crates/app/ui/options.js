@@ -1,5 +1,7 @@
 import { h, sheet } from './dom.js';
 import { t } from './words.js';
+import { choices, keepOne, langOf } from './sounds.js';
+import { folderOf, match, nameOf, startIn } from './subs.js';
 
 export function defaultOpts() {
   return {
@@ -9,8 +11,8 @@ export function defaultOpts() {
     pad_top: 0, pad_bottom: 0, pad_left: 0, pad_right: 0, pad_color: 'black',
     deinterlace: '', detelecine: false, denoise: '', sharpen: '', deblock: '',
     grayscale: false, fps: 0, hdr_to_sdr: false, strip_metadata: false,
-    mute: false, audio_tracks: null, audio_passthrough: false, audio_mixdown: '', audio_gain_db: 0, audio_drc: false, audio_loudnorm: false,
-    no_subs: false, sub_tracks: null, sub_default: null, sub_ext: null, sub_burn: false, sub_burn_track: null,
+    mute: false, audio_tracks: null, audio_passthrough: false, audio_mixdown: '', audio_gain_db: 0, audio_drc: false, audio_loudnorm: false, sound_keep: '',
+    no_subs: false, sub_tracks: null, sub_default: null, sub_ext: null, sub_burn: false, sub_burn_track: null, sub_only: false,
   };
 }
 
@@ -45,6 +47,7 @@ export function countOpts(raw) {
   if (o.mute) n++;
   else if (Array.isArray(o.audio_tracks)) n++;
   else {
+    if (o.sound_keep) n++;
     if (o.audio_passthrough) n++;
     if (o.audio_mixdown) n++;
     if (Math.abs(o.audio_gain_db || 0) > 0.05) n++;
@@ -103,9 +106,12 @@ const numIn = (val, go, min = 0, max = 9999, step = 2, disabled = false, int = t
   },
 });
 const chName = n => n === 1 ? t('mono') : n === 2 ? t('stereo') : n === 6 ? '5.1' : n === 8 ? '7.1' : n ? `${n}ch` : '';
+/** The name of a language in the language of the window. */
+export const langName = c => { let n; try { n = new Intl.DisplayNames([document.documentElement.lang], { type: 'language' }).of(c); } catch { /* not a code that Windows knows */ } n = n && n !== c ? n : c.toUpperCase(); return n[0].toLocaleUpperCase() + n.slice(1); };
 const baseName = p => p ? String(p).split(/[\\/]/).filter(Boolean).pop() ?? p : '';
 
-export function openOptions({ file, format, opts, invoke, onSave }) {
+/** `videos`: the films of the list when the options are for all of them, each with the subtitle that it has now: [{ id, path, name, sub: { path, burn } }]. `onSave` hears the options, and the subtitles that changed. */
+export function openOptions({ file, format, opts, invoke, onSave, videos = [], heard = [], at }) {
   const media = file?.media ?? null;
   const isVideoFile = !media || media.kind === 'video';
   const isAudioFmt = ['mp3', 'm4a', 'opus', 'ogg', 'flac', 'alac', 'wav', 'aiff', 'ac3', 'wma', 'amr', 'wv'].includes(format);
@@ -116,7 +122,7 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
   let d = normalizeOpts(opts);
   let startStr = fmtTime(d.start);
   let endStr = fmtTime(d.end);
-  let tab = picDisabled ? 'trim' : 'pic';
+  let tab = at ?? (picDisabled ? 'trim' : 'pic');
   let detectMsg = '';
   let detectBusy = false;
   let errMsg = '';
@@ -125,12 +131,12 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
     const list = media?.audio_tracks ?? [];
     if (!list.length) return [];
     const byId = new Map((src.audio_tracks ?? []).map(x => [x.index, x]));
-    const useFilter = Array.isArray(src.audio_tracks);
+    const useFilter = Array.isArray(src.audio_tracks), one = useFilter ? null : keepOne(list, src.sound_keep ?? '')?.track.index;
     return list.map(tr => {
       const prev = byId.get(tr.index);
       return {
         ...tr,
-        enabled: useFilter ? !!prev : true,
+        enabled: useFilter ? !!prev : one == null || one === tr.index,
         passthrough: prev?.passthrough ?? src.audio_passthrough ?? false,
         mixdown: prev?.mixdown ?? src.audio_mixdown ?? '',
         gain_db: prev?.gain_db ?? src.audio_gain_db ?? 0,
@@ -148,6 +154,28 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
     return new Set(list.map(x => x.index));
   };
   let subEnabled = initSubEnabled(d);
+
+  // Subtitles from files: for one film its own option, for many a pair for each.
+  const many = !file && videos.length > 0, films = file ? (file.path ? [{ path: file.path }] : []) : videos;
+  const firstPairs = videos.map(v => v.sub?.path ?? null);
+  let pairs = [...firstPairs], hints = videos.map(() => ({}));
+  let pool = [...new Set(pairs.filter(Boolean))], rest = [], beside = [], askAll = null;
+  // Until it is touched, each keeps what it has.
+  const firstBurn = videos.some(v => v.sub) && videos.every(v => !v.sub || v.sub.burn);
+  let burnAll = firstBurn, burnTouched = false;
+  const firstOnly = videos.some(v => v.sub) && videos.every(v => !v.sub || v.sub.only);
+  let onlyAll = firstOnly, onlyTouched = false;
+  const take = (paths, close) => {
+    const r = match(films, paths, close);
+    pool = [...new Set([...pool, ...paths])];
+    r.films.forEach((x, n) => { if (x.sub) { pairs[n] = x.sub; hints[n] = x; } else if (x.many && !pairs[n]) hints[n] = x; });
+    rest = [...new Set([...rest, ...r.rest])].filter(p => !pairs.includes(p));
+    return r.films.some(x => x.sub);
+  };
+  const subChanges = () => many ? videos.map((v, n) => {
+    const path = d.no_subs ? null : pairs[n], burn = path !== null && (burnTouched || !v.sub ? burnAll : v.sub.burn), only = path !== null && (onlyTouched || !v.sub ? onlyAll : !!v.sub.only);
+    return { id: v.id, sub: path ? { path, burn, only } : null, same: path === firstPairs[n] && (!path || burn === v.sub.burn && only === !!v.sub.only) };
+  }).filter(x => !x.same).map(({ id, sub }) => ({ id, sub })) : [];
 
   const buildResult = () => {
     const s = parseTime(startStr);
@@ -184,7 +212,7 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
         loudnorm: !!x.loudnorm,
       }));
       // What this file says about its sounds is all there is; the general settings must not come through behind it.
-      Object.assign(out, { audio_passthrough: false, audio_mixdown: '', audio_gain_db: 0, audio_drc: false, audio_loudnorm: false });
+      Object.assign(out, { audio_passthrough: false, audio_mixdown: '', audio_gain_db: 0, audio_drc: false, audio_loudnorm: false, sound_keep: '' });
     }
     if (media?.sub_tracks?.length > 0) {
       out.sub_tracks = subEnabled.size === media.sub_tracks.length ? null : [...subEnabled];
@@ -195,9 +223,36 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
   return sheet(close => {
     const tabsBox = h('div', { class: 'opts-tabs' });
     const body = h('div', { class: 'form scroll opts-body' });
-    const setBody = (...kids) => body.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
+    let shownTab = '';
+    const setBody = (...kids) => { const y = shownTab === tab ? body.scrollTop : 0; shownTab = tab; body.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false)); body.scrollTop = y; };
     const errEl = h('p', { class: 'bad' });
 
+    // Same names beside the films are offered, never taken by themselves.
+    if (films.some(f => f.path)) invoke('subs_beside', { paths: films.map(f => f.path).filter(Boolean) }).then(l => { beside = l; if (tab === 'sub' && match(films, l, true).films.some(x => x.sub)) render(); }, () => {});
+    const pick = async (many, from) => { try { return await invoke('choose_subs', { folder: from, many }); } catch { return []; } };
+    // Which sound stays, for all: only what the films in the list really have is offered, and which of them it does not fit is told.
+    const soundPick = () => {
+      if (file || !heard.some(f => f.tracks.length > 1) && !d.sound_keep) return null;
+      const follow = heard.filter(f => !f.own), own = heard.length - follow.length, l = choices(follow), name = c => c.lang ? langName(c.lang) : t('snd_pos', c.pos), few = l => l.slice(0, 5).map(f => f.name).join(', ') + (l.length > 5 ? ` ${t('sub_more', l.length - 5)}` : '');
+      const s = sel([['', t('snd_all')], ...l.map(c => [c.keep, t('snd_of', name(c), c.n, follow.length)]), ...(d.sound_keep && !l.some(c => c.keep === d.sound_keep) ? [[d.sound_keep, d.sound_keep.startsWith('lang:') ? langName(d.sound_keep.slice(5)) : t('snd_pos', d.sound_keep.slice(4))]] : [])], d.sound_keep, v => { d.sound_keep = v; render(); body.querySelector('.snd select')?.focus(); });
+      const r = d.sound_keep ? follow.map(f => [f, keepOne(f.tracks, d.sound_keep)]) : [], lack = r.filter(x => !x[1]).map(x => x[0]), two = r.filter(x => x[1]?.several);
+      return h('div', { class: 'snd', role: 'group', 'aria-label': t('snd_which') }, row(t('snd_which'), s), lack.length ? h('p', { class: 'note' }, t('snd_lack', few(lack))) : null,
+        two.length ? h('p', { class: 'note' }, t('snd_two', two.slice(0, 5).map(([f, k]) => `${f.name} (${[`#${f.tracks.indexOf(k.track) + 1}`, chName(k.track.channels), k.track.title].filter(Boolean).join(' · ')})`).join(', ') + (two.length > 5 ? ` ${t('sub_more', two.length - 5)}` : ''))) : null, own && d.sound_keep ? h('p', { class: 'note' }, t('snd_own', own)) : null);
+    };
+    const onlyBox = (has, now, go, burn) => has ? h('div', {}, chk(t('sub_only'), now, go), h('small', { class: 'only-how' }, t(now ? 'sub_only_yes' : burn ? 'sub_only_burn' : 'sub_only_no'))) : null;
+    const pairList = () => {
+      const got = pairs.filter(Boolean).length, short = l => l.slice(0, 6).map(nameOf).join(', ') + (l.length > 6 ? ` ${t('sub_more', l.length - 6)}` : '');
+      const line = (v, n) => {
+        const name = v.path ? nameOf(v.path) : v.name, s = h('select', { class: 'in', 'aria-label': `${t('opt_tab_sub')}: ${name}` }), fill = l => { s.replaceChildren(h('option', { value: '' }, t('sub_without')), ...l.map(p => h('option', { value: p }, nameOf(p) + (l.some(q => q !== p && nameOf(q) === nameOf(p)) ? ` (${nameOf(folderOf(p))})` : '')))); s.value = pairs[n] ?? ''; };
+        fill(pairs[n] ? [pairs[n]] : []); s.onfocus = () => { if (s.options.length < pool.length + 1) fill(pool); };
+        s.onchange = () => { const was = pairs[n]; pairs[n] = s.value || null; hints[n] = { hand: true }; rest = [...new Set([...rest, ...(was ? [was] : [])])].filter(p => !pairs.includes(p)); render(); body.querySelectorAll('.pairs select')[n]?.focus(); };
+        const note = pairs[n] ? (hints[n].how === 'episode' ? t('sub_by_episode') : hints[n].how === 'tail' ? t('sub_by_tail') : '') : t(hints[n].many ? 'sub_two' : hints[n].hand ? 'sub_hand' : 'sub_none');
+        return h('li', { class: pairs[n] ? '' : 'none' }, h('div', { title: v.path ?? v.name }, h('b', {}, name), note ? h('small', {}, note) : null), s, h('button', { class: 'btn small', title: t('sub_other'), 'aria-label': `${t('sub_other')}: ${name}`, onclick: async () => { const [p] = await pick(false, startIn([v]) ?? startIn(films)); if (p) { pool = [...new Set([...pool, p])]; pairs[n] = p; hints[n] = {}; rest = rest.filter(q => q !== p); render(); } } }, '…'));
+      };
+      return [h('p', { class: got === videos.length ? 'opt-msg' : 'note', role: 'status' }, t('sub_got', got, videos.length)), got < videos.length ? h('p', { class: 'note lack' }, t('sub_lack', short(videos.filter((_, n) => !pairs[n]).map(v => v.path ?? v.name)))) : null, rest.length ? h('p', { class: 'note' }, t('sub_rest', short(rest))) : null,
+        got ? onlyBox(videos.some((v, n) => pairs[n] && v.own), onlyAll, v => { onlyAll = v; onlyTouched = true; render(); }, burnAll && !isCopy) : null, got ? chk(t('sub_burn_all'), burnAll && !isCopy, v => { burnAll = v; burnTouched = true; render(); }, isCopy) : null,
+        got && (isCopy || burnAll && videos.some((v, n) => pairs[n] && v.copy)) ? h('p', { class: 'note' }, t('sub_copy_adds')) : null, h('ul', { class: 'pairs' }, videos.map(line))];
+    };
     const row = (label, ctrl) => h('div', { class: 'f' }, h('span', { class: 'lab' }, label), ctrl);
 
     const render = () => {
@@ -307,11 +362,12 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
         }
         if (audioState.length > 0) {
           const cards = audioState.map((tr, i) => {
-            const label = [`#${i + 1}`, tr.codec?.toUpperCase(), chName(tr.channels), tr.lang, tr.title].filter(Boolean).join(' · ');
+            const label = [`#${i + 1}`, tr.codec?.toUpperCase(), chName(tr.channels), langOf(tr.lang) ? langName(langOf(tr.lang)) : '', tr.title].filter(Boolean).join(' · ');
             return h('div', { class: 'track-card' + (tr.enabled ? '' : ' off') },
               h('div', { class: 'track-head' },
                 chk(label, tr.enabled, v => { tr.enabled = v; render(); }),
-                chk(t('opt_passthrough'), tr.passthrough, v => { tr.passthrough = v; render(); }, !tr.enabled),
+                h('div', { class: 'inline-checks' }, audioState.length > 1 && !(tr.enabled && audioState.filter(x => x.enabled).length === 1) ? h('button', { class: 'btn small', 'aria-label': `${t('snd_this')}: ${label}`, onclick: () => { for (const x of audioState) x.enabled = x === tr; render(); } }, t('snd_this')) : null,
+                  chk(t('opt_passthrough'), tr.passthrough, v => { tr.passthrough = v; render(); }, !tr.enabled)),
               ),
               tr.enabled && !tr.passthrough ? h('div', { class: 'track-body' },
                 h('div', { class: 'grid2' },
@@ -329,6 +385,7 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
         } else {
           setBody(
             muteRow,
+            soundPick(),
             h('p', { class: 'note' }, t('opt_aud_global')),
             chk(t('opt_passthrough'), d.audio_passthrough, v => { d.audio_passthrough = v; render(); }),
             !d.audio_passthrough ? h('div', { class: 'checks-col' },
@@ -340,49 +397,61 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
           );
         }
       } else if (tab === 'sub') {
-        const subs = media?.sub_tracks ?? [];
+        const subs = media?.sub_tracks ?? [], besideN = match(films, beside, true).films.filter((x, n) => x.sub && x.sub !== (many ? pairs[n] : d.sub_ext)).length;
         const extRow = h('div', { class: 'sub-ext-box' },
           h('span', { class: 'lab' }, t('opt_sub_ext')),
           h('div', { class: 'with' },
-            h('input', { class: 'in', type: 'text', readonly: true, value: baseName(d.sub_ext), placeholder: '—' }),
+            many && !d.sub_ext ? null : h('input', { class: 'in', type: 'text', readonly: true, value: baseName(d.sub_ext), placeholder: '—' }),
             h('button', {
               class: 'btn small',
               onclick: async () => {
-                const p = await invoke('choose_sub');
-                if (p) { d.sub_ext = p; d.sub_burn_track = null; render(); }
+                const l = await pick(many, startIn(films));
+                if (!l.length) return;
+                askAll = null;
+                if (!many) { d.sub_ext = l[0]; d.sub_burn_track = null; }
+                else if (!take(l) && l.length === 1 && !hints.some(x => x.many)) { rest = rest.filter(p => p !== l[0]); if (videos.length === 1) pairs[0] = l[0]; else askAll = l[0]; }
+                render();
               },
             }, t('opt_sub_pick')),
+            besideN ? h('button', { class: 'btn small', onclick: () => { askAll = null; if (many) take(match(films, beside, true).films.map(x => x.sub).filter(Boolean), true); else { d.sub_ext = match(films, beside, true).films[0].sub; d.sub_burn_track = null; } render(); } }, many ? t('sub_beside', besideN) : t('sub_beside_one')) : null,
+            many && !d.sub_ext && pairs.some(Boolean) ? h('button', { class: 'btn small', onclick: () => { pairs = pairs.map(() => null); hints = hints.map(() => ({})); rest = []; render(); } }, t('opt_sub_clear')) : null,
             d.sub_ext ? h('button', { class: 'btn small', onclick: () => { d.sub_ext = null; if (!d.sub_burn_track) d.sub_burn = false; render(); } }, t('opt_sub_clear')) : null,
           ),
-          d.sub_ext ? chk(t('opt_sub_burn_ext'), d.sub_burn, v => { d.sub_burn = v; if (v) d.sub_burn_track = null; render(); }, isCopy) : null,
+          d.sub_ext ? onlyBox(many ? videos.some(v => v.own) : subs.length > 0, d.sub_only, v => { d.sub_only = v; render(); }, d.sub_burn && !isCopy) : null, d.sub_ext && isCopy ? h('p', { class: 'note' }, t('sub_copy_adds')) : null,
+          d.sub_ext ? chk(t('opt_sub_burn_ext'), d.sub_burn && !isCopy, v => { d.sub_burn = v; if (v) d.sub_burn_track = null; render(); }, isCopy) : null,
+          askAll ? h('div', { class: 'warnbox', role: 'alert' }, t('sub_ask_all', nameOf(askAll), videos.length), h('div', { class: 'with', style: 'margin-top:8px' }, h('button', { class: 'btn small', onclick: () => { pairs = pairs.map(() => askAll); hints = hints.map(() => ({})); askAll = null; render(); } }, t('sub_yes_all', videos.length)), h('button', { class: 'btn small', onclick: () => { askAll = null; render(); } }, t('sub_no')))) : null,
+          many && (pairs.some(Boolean) || rest.length || hints.some(x => x.many)) ? pairList() : null,
         );
 
         const trackList = subs.length > 0 ? subs.map((tr, i) => {
-          const on = subEnabled.has(tr.index);
+          const on = subEnabled.has(tr.index) && !(d.sub_only && d.sub_ext);
           const tags = [tr.drawn ? t('opt_sub_img') : t('opt_sub_text'), tr.forced ? t('opt_sub_forced') : ''].filter(Boolean).join(', ');
           const label = [`#${i + 1}`, tr.codec?.toUpperCase(), tr.lang, tr.title, tags && `(${tags})`].filter(Boolean).join(' · ');
           const isDef = d.sub_default === tr.index;
           const isBurn = d.sub_burn && !d.sub_ext && d.sub_burn_track === tr.index;
           return h('div', { class: 'track-card compact' + (on || isBurn ? '' : ' off') },
             h('div', { class: 'track-head' },
-              chk(label, on, v => { if (v) subEnabled.add(tr.index); else { subEnabled.delete(tr.index); if (isDef) d.sub_default = null; if (isBurn) { d.sub_burn = false; d.sub_burn_track = null; } } render(); }),
+              chk(label, on, v => { if (v) { d.sub_only = false; subEnabled.add(tr.index); } else { subEnabled.delete(tr.index); if (isDef) d.sub_default = null; if (isBurn) { d.sub_burn = false; d.sub_burn_track = null; } } render(); }),
               h('div', { class: 'inline-checks' },
                 h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: isDef, disabled: !on || isBurn, onchange: e => { d.sub_default = e.target.checked ? tr.index : null; render(); } }), h('span', {}, t('opt_sub_default'))),
                 h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: isBurn, disabled: isCopy, onchange: e => { if (e.target.checked) { d.sub_burn = true; d.sub_burn_track = tr.index; d.sub_ext = null; } else { d.sub_burn = false; d.sub_burn_track = null; } render(); } }), h('span', {}, t('opt_sub_burn'))),
               ),
             ),
           );
-        }) : [h('p', { class: 'note' }, t(media ? 'opt_sub_none' : 'opt_sub_global'))];
+        }) : many && pairs.some(Boolean) ? [] : [h('p', { class: 'note' }, t(media ? 'opt_sub_none' : many ? 'sub_many_how' : 'opt_sub_global'))];
 
         setBody(
           !subContainerOk && !d.sub_burn ? h('p', { class: 'note' }, t('opt_sub_copy_note')) : null,
           chk(t('opt_no_subs'), d.no_subs, v => { d.no_subs = v; render(); }),
-          ...(!d.no_subs ? [...trackList, extRow] : []),
+          // Without films there is nobody whose subtitle it would be; it would go to all that come later.
+          ...(d.no_subs ? [] : !file && !many ? [h('p', { class: 'note' }, t('sub_first'))] : [...trackList, extRow]),
         );
       }
     };
 
     render();
+    // OK without a change is a Cancel: what is ready stays ready.
+    const before = JSON.stringify(buildResult());
 
     return [
       h('h2', {}, file ? `${t('opt_file')} · ${baseName(file.path || file.link?.title || '')}` : t('opt_title')),
@@ -400,6 +469,7 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
             errMsg = '';
             audioState = initAudioState(d);
             subEnabled = initSubEnabled(d);
+            pairs = pairs.map(() => null); hints = hints.map(() => ({})); rest = []; askAll = null;
             render();
           },
         }, t('opt_reset')),
@@ -410,7 +480,8 @@ export function openOptions({ file, format, opts, invoke, onSave }) {
             onclick: () => {
               const res = buildResult();
               if (!res) { tab = 'trim'; render(); return; }
-              onSave?.(res);
+              const subs = subChanges(); if (JSON.stringify(res) === before && !subs.length) { close(); return; }
+              onSave?.(res, subs);
               close(res);
             },
           }, t('ok')),

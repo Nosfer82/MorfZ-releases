@@ -9,7 +9,7 @@ use windows_sys::Win32::{System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ
 
 const EXE: &str = "MorfZ.exe";
 /// Everything that is installed, and so everything that is ever removed. A test compares it with what is packed.
-pub const FILES: [&str; 3] = [EXE, "GPL.txt", "Licences.txt"];
+pub const FILES: [&str; 4] = [EXE, "GPL.txt", "Licences.txt", "Manual.html"];
 const FOLDERS: [&str; 1] = ["engines"];
 /// Beside the program while it installs.
 const PACK: &str = "engines.zip";

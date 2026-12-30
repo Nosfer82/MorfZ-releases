@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 //! MorfZ changes films, sound and pictures into other formats.
 mod accounts;
+mod agent;
 mod check;
 mod engines;
 mod formats;
@@ -8,6 +9,7 @@ mod halves;
 mod install;
 mod jobs;
 mod links;
+mod mcp;
 mod media;
 mod newer;
 mod pictures;
@@ -35,7 +37,7 @@ fn greek() -> bool {
 fn start(home: State<Home>) -> Value {
     json!({
         "settings": settings::load(&home.0, "settings.json"), "check": settings::load(&home.0, "check.json"),
-        "greek": greek(), "version": env!("CARGO_PKG_VERSION"),
+        "greek": greek(), "version": env!("CARGO_PKG_VERSION"), "exe": std::env::current_exe().unwrap_or_default(),
         "engine": engines::dir().join("ffmpeg.exe").is_file(),
         "files": std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect::<Vec<_>>(),
         "accounts": accounts::signed(&home.0), "downloads": jobs::downloads(),
@@ -58,10 +60,26 @@ async fn choose(window: WebviewWindow, folder: bool) -> Vec<String> {
     let l = if folder { d.pick_folder().await.into_iter().collect() } else { d.pick_files().await.unwrap_or_default() };
     l.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
 }
+const SUBS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 #[tauri::command]
-async fn choose_sub(window: WebviewWindow) -> Option<String> {
-    let f = rfd::AsyncFileDialog::new().set_parent(&window).add_filter("Subtitles", &["srt", "ass", "ssa", "vtt"]).pick_file().await?;
-    Some(f.path().to_string_lossy().into_owned())
+async fn choose_subs(window: WebviewWindow, folder: Option<PathBuf>, many: bool) -> Vec<String> {
+    let mut d = rfd::AsyncFileDialog::new().set_parent(&window).add_filter("Subtitles", &SUBS);
+    if let Some(f) = folder.filter(|f| f.is_dir()) {
+        d = d.set_directory(f);
+    }
+    let l = if many { d.pick_files().await.unwrap_or_default() } else { d.pick_file().await.into_iter().collect() };
+    l.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
+}
+/// The subtitle files that lie in the folders of these films, not deeper.
+#[tauri::command]
+async fn subs_beside(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    tauri::async_runtime::spawn_blocking(move || beside(&paths)).await.unwrap_or_default()
+}
+fn beside(films: &[PathBuf]) -> Vec<PathBuf> {
+    let dirs: std::collections::BTreeSet<_> = films.iter().filter_map(|p| p.parent()).collect();
+    let mut l: Vec<_> = dirs.into_iter().take(200).filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|r| r.flatten().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| SUBS.iter().any(|k| e.eq_ignore_ascii_case(k))) && p.is_file()).take(5000).collect();
+    l.sort();
+    l
 }
 #[tauri::command]
 async fn detect_crop(path: PathBuf) -> Result<(u32, u32, u32, u32), String> {
@@ -248,6 +266,10 @@ fn exit(app: AppHandle) {
 fn main() {
     // Files that lie beside a film are never taken for parts of the program.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // For AI agents; see agent.rs.
+    if std::env::args_os().nth(1).is_some_and(|x| x == "--mcp") {
+        return mcp::run(agent::Converter::new(settings::home()));
+    }
     if tauri::webview_version().is_err() {
         return install::no_webview();
     }
@@ -267,7 +289,7 @@ fn main() {
         .manage(Home(home))
         .manage(jobs::Queue::default())
         .manage(Checking::default())
-        .invoke_handler(tauri::generate_handler![start, save, set_look, choose, choose_sub, detect_crop, add, look, sign_in, sign_out, cookie_file, renew, go, stop, hold, check_pc, stop_check, advice, show_item, exit, newer::update_look, newer::update_go, newer::update_stop, newer::update_page])
+        .invoke_handler(tauri::generate_handler![start, save, set_look, choose, choose_subs, subs_beside, detect_crop, add, look, sign_in, sign_out, cookie_file, renew, go, stop, hold, check_pc, stop_check, advice, show_item, exit, newer::update_look, newer::update_go, newer::update_stop, newer::update_page])
         .setup(move |app| {
             let mut w = WebviewWindowBuilder::new(app, "main", WebviewUrl::default());
             if own {
@@ -293,6 +315,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subtitles_beside_films() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("β/x.srt")).unwrap();
+        for n in ["α.mkv", "α.SRT", "β/1.mkv", "β/1.el.ass", "β/n.txt"] {
+            std::fs::write(d.path().join(n), "").unwrap();
+        }
+        let of = |l: &[&str]| beside(&l.iter().map(|n| d.path().join(n)).collect::<Vec<_>>()).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!((of(&["α.mkv"]), of(&["α.mkv", "β/1.mkv", "β/2.mkv"]), of(&["γ/1.mkv"])), (vec!["α.SRT".into()], vec!["α.SRT".to_string(), "1.el.ass".into()], vec![]));
+    }
     #[test]
     fn folders_give_their_files() {
         let d = tempfile::tempdir().unwrap();

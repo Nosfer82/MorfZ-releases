@@ -774,4 +774,67 @@ mod tests {
         }
         assert_eq!(fit("film", ".mp4"), "film.mp4");
     }
+    #[test]
+    fn a_subtitle_from_outside_and_those_of_the_film() {
+        use formats::Options;
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n);
+        for (n, w) in [("a", "FIRST"), ("b", "SECOND"), ("x", "OUTSIDE")] {
+            fs::write(at(&format!("{n}.srt")), format!("1\n00:00:00,000 --> 00:00:02,000\n{w}\n")).unwrap();
+        }
+        let (a, b, x) = (at("a.srt"), at("b.srt"), at("x.srt").to_string_lossy().into_owned());
+        own(&["-f", "lavfi", "-i", "color=s=160x120:d=2", "-i", a.to_str().unwrap(), "-i", b.to_str().unwrap(), "-map", "0", "-map", "1", "-map", "2", "-pix_fmt", "yuv420p", "-c:s", "srt", "-disposition:s:0", "default", "-disposition:s:1", "forced"], &at("two.mkv"));
+        // Text, shown first, forced.
+        let subs = |p: &Path| media::read(p).unwrap().sub_tracks.iter().enumerate().map(|(n, t)| { let o = engines::command("ffmpeg").args(["-v", "error", "-i"]).arg(p).args(["-map", &format!("0:s:{n}"), "-f", "srt", "-"]).output().unwrap(); (String::from_utf8_lossy(&o.stdout).lines().nth(2).unwrap_or("").trim().to_string(), t.default, t.forced) }).collect::<Vec<_>>();
+        let mut n = 0;
+        let mut go = |f: &str, o: Options| { n += 1; subs(&run(&at("home"), &job(&at("two.mkv"), f, &at(&n.to_string()), o), &Live::default(), |_, _, _| (), |_| ()).unwrap().0) };
+        let (one, two, out) = (("FIRST".to_string(), false, false), ("SECOND".to_string(), false, true), ("OUTSIDE".to_string(), true, false));
+        for f in ["mkv_h264", "copy", "mp4_h264"] {
+            let with = |burn, only| Options { sub_ext: Some(x.clone()), sub_burn: burn, sub_only: only, ..Default::default() };
+            // MP4 has no place for "forced" in every version of the engine; what matters there is which one is shown.
+            let plain = |l: Vec<(String, bool, bool)>| l.into_iter().map(|t| (t.0, t.1, t.2 && f == "mkv_h264")).collect::<Vec<_>>();
+            assert_eq!(plain(go(f, with(false, false))), plain(vec![one.clone(), two.clone(), out.clone()]), "{f}: all, and the outside one first");
+            assert_eq!(plain(go(f, with(false, true))), plain(vec![out.clone()]), "{f}: only the outside one");
+            if f != "copy" {
+                // The engine marks the first one in an MP4 by itself; the window says that two may be seen.
+                let l = plain(go(f, with(true, false))).into_iter().map(|t| (t.0, t.1 && f != "mp4_h264", t.2)).collect::<Vec<_>>();
+                assert_eq!(l, plain(vec![one.clone(), two.clone()]), "{f}: burnt, and none shown over it");
+                assert!(go(f, with(true, true)).is_empty(), "{f}: burnt, and no other");
+            }
+            assert_eq!(go(f, Options { sub_only: true, ..Default::default() }).len(), 2, "{f}: alone it takes nothing away");
+        }
+    }
+    #[test]
+    fn one_sound_of_several() {
+        use formats::Options;
+        let d = tempfile::tempdir().unwrap();
+        let film = |n: &str, l: &[(&str, &str, bool)]| {
+            let mut a: Vec<String> = ["-f", "lavfi", "-i", "testsrc=s=160x120:d=1", "-f", "lavfi", "-i", "sine=d=1", "-map", "0"].map(String::from).into();
+            for _ in l { a.extend(["-map".into(), "1".into()]); }
+            for (i, (lang, title, usual)) in l.iter().enumerate() {
+                for x in [format!("language={lang}"), format!("title={title}")] { a.extend([format!("-metadata:s:a:{i}"), x]); }
+                a.extend([format!("-disposition:a:{i}"), if *usual { "default" } else { "0" }.into()]);
+            }
+            a.extend(["-pix_fmt", "yuv420p", "-c:a", "aac"].map(String::from));
+            let p = d.path().join(n);
+            own(&a.iter().map(String::as_str).collect::<Vec<_>>(), &p);
+            p
+        };
+        let films = [film("a.mkv", &[("eng", "", true), ("gre", "", false)]), film("b.mkv", &[("ell", "Σχόλια σκηνοθέτη", true), ("ell", "Ταινία", false), ("eng", "", false)]), film("c.mkv", &[("eng", "", true), ("fre", "", false)]), film("d.mkv", &[("und", "one", true), ("und", "two", false)])];
+        let mut n = 0;
+        let mut go = |p: &Path, f: &str, o: Options| { n += 1; let p = run(&d.path().join("home"), &job(p, f, &d.path().join(n.to_string()), o), &Live::default(), |_, _, _| (), |_| ()).unwrap().0; media::read(&p).unwrap().audio_tracks.iter().map(|t| (formats::lang_of(&t.lang), t.codec.clone(), t.default)).collect::<Vec<_>>() };
+        let keep = |k: &str| Options { sound_keep: k.into(), ..Default::default() };
+        for f in ["mp4_h264", "mkv_h264", "copy"] {
+            assert_eq!(go(&films[0], f, keep("lang:el")), [("el".to_string(), "aac".to_string(), true)], "{f}: the one that stays is the usual one");
+            assert_eq!(go(&films[1], f, keep("lang:el")).len(), 1);
+            assert_eq!(go(&films[2], f, keep("lang:el")).len(), 2, "{f}: never without sound");
+            assert_eq!((go(&films[3], f, keep("pos:2")).len(), go(&films[0], f, keep("pos:3")).len()), (1, 2));
+        }
+        let m = media::read(&films[1]).unwrap();
+        assert_eq!((formats::keep_one(&m.audio_tracks, "lang:el"), formats::keep_one(&m.audio_tracks, "lang:de")), (Some(m.audio_tracks[1].index), None), "the film, not the commentary, although that one is marked");
+        assert_eq!(go(&films[0], "mp3", keep("lang:el")).len(), 1);
+        let own_list = Options { audio_tracks: Some(vec![formats::AudioTrackOpt { index: 1, ..Default::default() }]), ..keep("lang:el") };
+        assert_eq!(go(&films[0], "mkv_h264", own_list)[0].0, "en", "a file's own choice wins");
+        assert_eq!(["eng", "en-US", "English", "GRE", "und", "", "xyz"].map(formats::lang_of), ["en", "en", "en", "el", "", "", "xyz"]);
+    }
 }
