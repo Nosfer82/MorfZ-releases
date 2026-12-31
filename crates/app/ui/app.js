@@ -119,7 +119,7 @@ const SITES = { youtube: 'YouTube', facebook: 'Facebook', tiktok: 'TikTok', inst
 function linkBar() {
   const i = h('input', { type: 'text', spellcheck: 'false', 'aria-label': 'link' }), take = text => { if (links(text)) i.value = ''; else if (text.trim()) say(t('no_link')); };
   i.onkeydown = e => { if (e.key === 'Enter') take(i.value); }; i.onpaste = e => { const text = e.clipboardData.getData('text'); if (/https?:|www\./.test(text)) { e.preventDefault(); take(text); } };
-  return h('div', { id: 'link' }, line('links'), i, h('button', { class: 'btn', onclick: async () => { if (i.value.trim()) return take(i.value); const text = await navigator.clipboard.readText().catch(() => ''); if (text.trim()) take(text); else { i.focus(); say(t('no_link')); } } }));
+  return h('div', { id: 'link', onclick: e => { if (!e.target.closest('button')) i.focus(); } }, line('links'), i, h('button', { class: 'btn', onclick: async () => { if (i.value.trim()) return take(i.value); const text = await navigator.clipboard.readText().catch(() => ''); if (text.trim()) take(text); else { i.focus(); say(t('no_link')); } } }));
 }
 /** Every address in a text; each is looked up by itself. */
 export function links(text) {
