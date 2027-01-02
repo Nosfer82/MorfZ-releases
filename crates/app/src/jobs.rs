@@ -305,9 +305,9 @@ fn settle_look(part: &Path, mux: &str) -> bool {
 }
 fn once(from: &Path, plan: &formats::Plan, mux: &str, part: &Path, live: &Live, tell: &impl Fn(f64, f64)) -> Result<(), String> {
     let mut c = engines::command("ffmpeg");
-    c.args(["-v", "error", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-y"]).args(&plan.input_args).arg("-i").arg(from);
+    c.args(["-v", "error", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-y", "-protocol_whitelist", "file,pipe"]).args(&plan.input_args).arg("-i").arg(from);
     for (extra_args, extra) in &plan.extra_inputs {
-        c.args(extra_args).arg("-i").arg(extra);
+        c.args(["-protocol_whitelist", "file,pipe"]).args(extra_args).arg("-i").arg(extra);
     }
     c.args(&plan.output_args).args(["-f", mux]).arg(part);
     let (mut child, group) = engines::start(&mut c).map_err(|_| "engine|")?;

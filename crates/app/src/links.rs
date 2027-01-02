@@ -21,11 +21,39 @@ const FILMS: usize = 300;
 const ALBUM: usize = 200;
 const PHOTOS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic"];
 
-/// Only real addresses of the web: nothing that a tool could take for an option or a file.
+/// Only public addresses of the web: nothing that a tool could take for an option, a file, or a local/private network target.
 pub fn proper(u: &str) -> Option<String> {
     let u = u.trim();
     let u = if u.starts_with("www.") { format!("https://{u}") } else { u.to_string() };
-    tauri::Url::parse(&u).ok().filter(|p| ["http", "https"].contains(&p.scheme()) && p.host_str().is_some()).map(|p| p.to_string())
+    let p = tauri::Url::parse(&u).ok()?;
+    if !["http", "https"].contains(&p.scheme()) {
+        return None;
+    }
+    let bad_v4 = |ip: std::net::Ipv4Addr| {
+        let o = ip.octets();
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || (o[0] == 100 && (64..=127).contains(&o[1]))
+    };
+    let host = p.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return None;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
+        if bad_v4(ip) {
+            return None;
+        }
+    } else if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+        let seg0 = ip.segments()[0];
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+            return None;
+        }
+        if let Some(v4) = ip.to_ipv4_mapped()
+            && bad_v4(v4)
+        {
+            return None;
+        }
+    }
+    Some(p.to_string())
 }
 fn film(home: &Path, cookies: Option<&Path>) -> Command {
     let mut c = engines::command("yt-dlp");
@@ -210,7 +238,7 @@ mod tests {
     #[test]
     fn only_addresses_of_the_web() {
         assert_eq!(proper(" www.youtube.com/watch?v=1 ").as_deref(), Some("https://www.youtube.com/watch?v=1"));
-        assert!(["--exec calc", "file:///c:/x", "C:\\x.mp4", "ftp://x/y", "", "javascript:1"].iter().all(|u| proper(u).is_none()));
+        assert!(["--exec calc", "file:///c:/x", "C:\\x.mp4", "ftp://x/y", "", "javascript:1", "http://127.0.0.1/x", "http://169.254.169.254/latest", "http://192.168.1.1/a", "http://10.0.0.1/a", "http://100.64.0.1/a", "http://[::1]/a", "http://[::ffff:127.0.0.1]/a", "http://localhost:8080/x", "http://foo.local/x"].iter().all(|u| proper(u).is_none()));
     }
     /// By hand, over the internet: a free film of the Blender Foundation and a free photo.
     #[test]

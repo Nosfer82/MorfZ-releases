@@ -20,6 +20,15 @@ pub struct Tool {
     pub about: &'static str,
     /// JSON Schema of the arguments.
     pub input: Value,
+    pub open_world: bool,
+}
+
+impl Tool {
+    #[allow(dead_code)]
+    pub fn online(mut self) -> Self {
+        self.open_world = true;
+        self
+    }
 }
 
 /// `args`: name, type, description; a "!" before the name makes it required. Types: string, integer, number, boolean, strings, integers.
@@ -37,7 +46,7 @@ pub fn tool(name: &'static str, does: Does, about: &'static str, args: &[(&str, 
             k => json!({"type": k, "description": about}),
         });
     }
-    Tool { name, does, about, input: json!({"type": "object", "properties": p, "required": need, "additionalProperties": false}) }
+    Tool { name, does, about, input: json!({"type": "object", "properties": p, "required": need, "additionalProperties": false}), open_world: false }
 }
 
 pub trait Agent: Send + Sync + 'static {
@@ -79,7 +88,7 @@ fn check(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 fn listed(t: &Tool) -> Value {
-    json!({"name": t.name, "description": t.about, "inputSchema": t.input, "annotations": {"readOnlyHint": t.does == Does::Reads, "destructiveHint": t.does == Does::Removes, "openWorldHint": false}})
+    json!({"name": t.name, "description": t.about, "inputSchema": t.input, "annotations": {"readOnlyHint": t.does == Does::Reads, "destructiveHint": t.does == Does::Removes, "openWorldHint": t.open_world}})
 }
 
 fn answer<A: Agent>(a: &A, tools: &[Tool], method: &str, p: &Value) -> Result<Value, (i32, String)> {
@@ -109,24 +118,68 @@ fn answer<A: Agent>(a: &A, tools: &[Tool], method: &str, p: &Value) -> Result<Va
 
 /// Works until the agent's program closes the line. Every call has its own thread, so a long one does not hold up the others.
 pub fn run<A: Agent>(agent: A) {
+    use std::io::Read;
+    const MAX_LINE: u64 = 4 << 20;
+    const MAX_BUSY: usize = 16;
+    struct Busy(Arc<AtomicUsize>);
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
     let agent = Arc::new(agent);
     let tools = Arc::new(agent.tools());
     let busy = Arc::new(AtomicUsize::new(0));
-    for line in std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    loop {
+        let mut buf = Vec::new();
+        let n = match reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() as u64 > MAX_LINE && !buf.ends_with(b"\n") {
+            // Drain the rest of the oversized line without keeping it in memory.
+            let mut drop_buf = Vec::new();
+            loop {
+                drop_buf.clear();
+                match reader.read_until(b'\n', &mut drop_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if drop_buf.ends_with(b"\n") => break,
+                    Ok(_) => continue,
+                }
+            }
+            send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Message too large."}}));
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "This is not UTF-8."}}));
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(q) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
             send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "This is not JSON."}}));
             continue;
         };
         // A notice needs no answer.
         let (Some(id), Some(method)) = (q.get("id").filter(|i| !i.is_null()).cloned(), q["method"].as_str().map(str::to_string)) else { continue };
+        if busy.load(Ordering::SeqCst) >= MAX_BUSY {
+            send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Too many requests at once."}}));
+            continue;
+        }
         let (a, t, b) = (agent.clone(), tools.clone(), busy.clone());
         busy.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
+            let _guard = Busy(b);
             send(match answer(&*a, &t, &method, &q["params"]) {
                 Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
                 Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
             });
-            b.fetch_sub(1, Ordering::SeqCst);
         });
     }
     agent.end();
@@ -140,10 +193,29 @@ fn send(v: Value) {
     let _ = writeln!(o, "{v}").and_then(|_| o.flush());
 }
 
-/// A path the agent gave. It has no folder of its own that the user knows, so only whole paths count.
+/// Refuses UNC (`\\server\share`), device (`\\.\...`, `\\?\...`), relative, and `..` paths.
+#[allow(dead_code)]
+pub fn is_safe_path(p: &std::path::Path) -> bool {
+    let raw = p.as_os_str().to_string_lossy();
+    if raw.is_empty() || raw.starts_with(r"\\") || raw.starts_with("//") || !p.is_absolute() {
+        return false;
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !matches!(p.components().next(), Some(std::path::Component::Prefix(pre)) if matches!(pre.kind(), std::path::Prefix::Disk(_))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A path the agent gave. It has no folder of its own that the user knows, so only whole local paths count.
 pub fn path(args: &Value, name: &str) -> Result<std::path::PathBuf, String> {
     let p = std::path::PathBuf::from(args[name].as_str().unwrap_or("").trim());
-    if p.is_absolute() { Ok(p) } else { Err(format!("\"{name}\" must be a whole path, such as C:\\Folder\\file.")) }
+    if is_safe_path(&p) { Ok(p) } else { Err(format!("\"{name}\" must be a whole local path, such as C:\\Folder\\file.")) }
 }
 #[allow(dead_code)]
 pub fn count(args: &Value, name: &str, usual: usize, most: usize) -> usize {
@@ -195,5 +267,12 @@ mod tests {
         assert!(c("greet", json!({"name": "a", "tmes": 2})).1.contains("no argument"));
         assert!(c("greet", json!({"name": 5})).0 && c("wipe", json!({"ids": [1]})).0);
         assert!(c("wipe", json!({"ids": ["a"]})).1.contains("error of its own"));
+    }
+    #[test]
+    fn only_whole_local_paths() {
+        assert!(path(&json!({"p": r"C:\Folder\file.txt"}), "p").is_ok());
+        for bad in [r"\\attacker\share\x", r"//attacker/share/x", r"\\.\PhysicalDrive0", r"\\?\C:\a", r"C:\a\..\b", r"relative\a", ""] {
+            assert!(path(&json!({"p": bad}), "p").is_err(), "{bad}");
+        }
     }
 }

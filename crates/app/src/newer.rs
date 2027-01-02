@@ -7,11 +7,23 @@ use tauri::{AppHandle, Emitter};
 
 macro_rules! name { () => { "MorfZ" } }
 static HALT: AtomicBool = AtomicBool::new(false);
+static GOING: AtomicBool = AtomicBool::new(false);
+struct Going;
+impl Drop for Going {
+    fn drop(&mut self) {
+        GOING.store(false, Relaxed);
+    }
+}
 
 fn page() -> update::App {
     // Tests ask a server on this PC, and only with a data folder of their own.
-    let up = name!().to_uppercase();
-    let test = std::env::var(format!("{up}_UPDATE_URL")).ok().filter(|_| std::env::var_os(format!("{up}_DATA")).is_some());
+    #[cfg(any(test, debug_assertions))]
+    let test = {
+        let up = name!().to_uppercase();
+        std::env::var(format!("{up}_UPDATE_URL")).ok().filter(|_| std::env::var_os(format!("{up}_DATA")).is_some())
+    };
+    #[cfg(not(any(test, debug_assertions)))]
+    let test = None;
     update::App { repo: concat!("Nosfer82/", name!(), "-releases"), file: concat!(name!(), "-Setup.exe"), version: env!("CARGO_PKG_VERSION"), test }
 }
 /// Is there a newer version? `install` tells whether it can be put in place from here; a portable copy is renewed by hand.
@@ -26,6 +38,10 @@ pub fn update_go(handle: AppHandle) -> Result<(), String> {
     if !install::here() {
         return Err("portable".into());
     }
+    if GOING.swap(true, Relaxed) {
+        return Err("busy".into());
+    }
+    let _g = Going;
     HALT.store(false, Relaxed);
     let n = update::look(&page())?.ok_or("none")?;
     let f = update::fetch(&page(), &n, &HALT, |s| drop(handle.emit("update", s)))?;
@@ -37,5 +53,6 @@ pub fn update_stop() {
 }
 #[tauri::command]
 pub fn update_page() {
-    let _ = Command::new("explorer.exe").arg(concat!("https://github.com/Nosfer82/", name!(), "-releases/releases/latest")).spawn();
+    let explorer = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("explorer.exe");
+    let _ = Command::new(explorer).arg(concat!("https://github.com/Nosfer82/", name!(), "-releases/releases/latest")).spawn();
 }

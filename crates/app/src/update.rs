@@ -60,7 +60,13 @@ impl Drop for Net {
 }
 /// Reads an address piece by piece. Windows follows GitHub's redirects itself, but never from https to http.
 fn read(url: &str, mut each: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
-    let (safe, rest) = if let Some(r) = url.strip_prefix("https://") { (true, r) } else { (false, url.strip_prefix("http://127.0.0.1").map(|_| &url[7..]).ok_or("address")?) };
+    let (safe, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(after) = url.strip_prefix("http://127.0.0.1") && (after.starts_with(':') || after.starts_with('/')) {
+        (false, &url[7..])
+    } else {
+        return Err("address".into());
+    };
     let (host, path) = rest.split_at(rest.find('/').ok_or("address")?);
     let (name, port) = match host.split_once(':') { Some((n, p)) => (n, p.parse().map_err(|_| "address")?), None => (host, if safe { 443 } else { 80 }) };
     unsafe {
@@ -92,20 +98,27 @@ fn read(url: &str, mut each: impl FnMut(&[u8]) -> Result<(), String>) -> Result<
         }
     }
 }
-struct Sum(*mut c_void, *mut c_void);
+struct Sum(*mut c_void, *mut c_void, bool);
 impl Sum {
     fn new() -> Self {
         let (mut a, mut h) = (null_mut(), null_mut());
-        unsafe {
-            BCryptOpenAlgorithmProvider(&mut a, wide("SHA256").as_ptr(), null(), 0);
-            BCryptCreateHash(a, &mut h, null_mut(), 0, null(), 0, 0);
-        }
-        Self(a, h)
+        let ok = unsafe {
+            BCryptOpenAlgorithmProvider(&mut a, wide("SHA256").as_ptr(), null(), 0) == 0
+                && !a.is_null()
+                && BCryptCreateHash(a, &mut h, null_mut(), 0, null(), 0, 0) == 0
+                && !h.is_null()
+        };
+        Self(a, h, ok)
     }
     fn add(&mut self, d: &[u8]) {
-        unsafe { BCryptHashData(self.1, d.as_ptr(), d.len() as u32, 0) };
+        if self.2 && !self.1.is_null() && unsafe { BCryptHashData(self.1, d.as_ptr(), d.len() as u32, 0) } != 0 {
+            self.2 = false;
+        }
     }
     fn end(self) -> Option<String> {
+        if !self.2 || self.1.is_null() {
+            return None;
+        }
         let mut o = [0u8; 32];
         (unsafe { BCryptFinishHash(self.1, o.as_mut_ptr(), 32, 0) } == 0).then(|| o.iter().map(|b| format!("{b:02x}")).collect())
     }
@@ -113,8 +126,12 @@ impl Sum {
 impl Drop for Sum {
     fn drop(&mut self) {
         unsafe {
-            BCryptDestroyHash(self.1);
-            BCryptCloseAlgorithmProvider(self.0, 0);
+            if !self.1.is_null() {
+                BCryptDestroyHash(self.1);
+            }
+            if !self.0.is_null() {
+                BCryptCloseAlgorithmProvider(self.0, 0);
+            }
         }
     }
 }
@@ -240,6 +257,11 @@ mod tests {
         assert!(!p.exists(), "nothing wrong is left lying about");
         assert_eq!(fetch(&a, &n, &AtomicBool::new(true), |_| ()), Err("stopped".into()));
         assert_eq!(look(&App { version: "1.0.0", ..app(Some(h)) }), Ok(None));
+    }
+    #[test]
+    fn refuses_loopback_prefix_spoof() {
+        assert_eq!(read("http://127.0.0.1.evil.com/latest", |_| Ok(())), Err("address".into()));
+        assert_eq!(read("http://127.0.0.1evil/latest", |_| Ok(())), Err("address".into()));
     }
     /// By hand: asks the real GitHub.
     #[test]

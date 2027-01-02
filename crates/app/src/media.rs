@@ -79,7 +79,7 @@ pub fn read(p: &Path) -> Result<Media, String> {
     }
 }
 fn film(p: &Path) -> Result<Media, String> {
-    let out = engines::ask("ffprobe", &["-v".as_ref(), "error".as_ref(), "-show_streams".as_ref(), "-show_format".as_ref(), "-show_chapters".as_ref(), "-of".as_ref(), "json".as_ref(), "-i".as_ref(), p.as_os_str()], Duration::from_secs(40)).ok_or("unknown")?;
+    let out = engines::ask("ffprobe", &["-v".as_ref(), "error".as_ref(), "-protocol_whitelist".as_ref(), "file,pipe".as_ref(), "-show_streams".as_ref(), "-show_format".as_ref(), "-show_chapters".as_ref(), "-of".as_ref(), "json".as_ref(), "-i".as_ref(), p.as_os_str()], Duration::from_secs(40)).ok_or("unknown")?;
     from(&serde_json::from_slice(&out).map_err(|_| "unknown")?, p.metadata().map_or(0, |m| m.len())).ok_or("unknown".into())
 }
 fn from(v: &Value, bytes: u64) -> Option<Media> {

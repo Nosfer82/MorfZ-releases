@@ -246,9 +246,11 @@ fn advice(check: check::Check) -> Value {
 }
 #[tauri::command]
 fn show_item(path: PathBuf) {
-    if path.exists() {
+    let s = path.to_string_lossy();
+    if path.exists() && !s.contains('"') && !s.chars().any(char::is_control) {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+        let explorer = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("explorer.exe");
+        let _ = std::process::Command::new(explorer).raw_arg(format!("/select,\"{s}\"")).spawn();
     }
 }
 #[tauri::command]

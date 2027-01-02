@@ -307,7 +307,7 @@ pub fn detect_crop(from: &Path, duration: f64, wide: u32, high: u32, stop: &Atom
             return None;
         }
         let mut c = engines::command("ffmpeg");
-        c.args(["-hide_banner", "-v", "info", "-ss", &format!("{t:.3}"), "-i"]).arg(from).args(["-t", "2", "-vf", "cropdetect=24:2:0", "-an", "-sn", "-dn", "-f", "null", "-"]);
+        c.args(["-hide_banner", "-v", "info", "-protocol_whitelist", "file,pipe", "-ss", &format!("{t:.3}"), "-i"]).arg(from).args(["-t", "2", "-vf", "cropdetect=24:2:0", "-an", "-sn", "-dn", "-f", "null", "-"]);
         let Ok((mut child, group)) = engines::start(&mut c) else { continue };
         on_group(Some(group));
         let Some(mut err) = child.stderr.take() else {
